@@ -359,7 +359,7 @@ private fun ProfileSection(vm: ProbeViewModel) {
     var weight by remember(p) { mutableStateOf(p?.weightKg?.toString() ?: "") }
     var age by remember(p) { mutableStateOf(p?.age?.toString() ?: "") }
     var step by remember(p) { mutableStateOf(p?.stepCm?.toString() ?: "") }
-    var sex by remember(p) { mutableStateOf(p?.sex ?: 1) }
+    var sex by remember(p) { mutableStateOf(p?.sex ?: 0) }
     Text("Your body (for the band's distance and calories)", style = MaterialTheme.typography.labelLarge)
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         NumberField("Height cm", height, Modifier.weight(1f)) { height = it }
@@ -369,7 +369,7 @@ private fun ProfileSection(vm: ProbeViewModel) {
         NumberField("Age", age, Modifier.weight(1f)) { age = it }
         NumberField("Step cm", step, Modifier.weight(1f)) { step = it }
     }
-    Choice("Sex", listOf(1, 0), sex, { if (it == 1) "Male" else "Female" }) { sex = it }
+    Choice("Sex", listOf(0, 1), sex, { if (it == 0) "Male" else "Female" }) { sex = it }
     val new = runCatching {
         com.bandprobe.band.CrpProtocol.Profile(height.toInt(), weight.toInt(), age.toInt(), sex, step.toInt())
             .also { com.bandprobe.band.CrpProtocol.setUserInfo(it) }

@@ -355,8 +355,8 @@ object CrpProtocol {
 
     /**
      * 1/0 user profile, as Da Halo sends it on every connect: height, weight, age, sex, step
-     * length. The band uses it for distance and calories. Sex: classic Moyoung uses the same byte;
-     * which of 0/1 is male is not confirmed for the LC116.
+     * length. The band uses it for distance and calories. Sex: 0 = male, 1 = female
+     * (confirmed against Da Halo's profile screen).
      */
     data class Profile(val heightCm: Int, val weightKg: Int, val age: Int, val sex: Int, val stepCm: Int)
 
