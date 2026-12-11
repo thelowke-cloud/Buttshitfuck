@@ -245,4 +245,18 @@ class CrpProtocolTest {
         assertTrue(CrpProtocol.matches(f, q1))
         assertFalse(CrpProtocol.matches(f, CrpProtocol.queryTimingHr(0, 0)))
     }
+
+    @Test fun hrTimelineFromApp1945Sync() {
+        // Real reply, 2026-12-11 19:45: day 0, page 1 (12:00-23:55).
+        val vals = "6F 46 65 5E 42 50 5E 00 00 5F 5E 55 58 4C 65 48 57 5E 62 6D 5F 65 51 61 56 6D 43 61 67 62 5C 41 41 5C " +
+            "5C 66 60 57 5C 45 5B 61 6E 5A 59 4F 5E 58 77 60 6D 73 62 74 61 00 4C 66"
+        val body = ByteArray(34) + hex(vals) + ByteArray(144 - 34 - 58)
+        val page = CrpProtocol.decodeTimingHr(Frame(15, byteArrayOf(0, 1) + body, 2))
+        val idx = page.bpm.indices.filter { page.bpm[it] > 0 }
+        assertEquals(34, idx.first())   // 12:00 + 34 x 5 min = 14:50
+        assertEquals(91, idx.last())    // 19:35
+        assertEquals(55, idx.size)
+        assertEquals(111, page.bpm[34])
+        assertEquals(119, page.bpm.max())
+    }
 }

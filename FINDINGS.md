@@ -76,9 +76,9 @@ Legend: ✅ works · ⚠️ partial · ❌ fails · ⬜ not tested yet
 | 6e | Vibration strength | `9/0` | ✅ | Read back 3. Alarm at 19:07 felt better at 3 than at 2 ("weird and soft"). Is anything above 3 possible? Da Halo never sent more than 3 | `RX FD DA 10 08 09 00 01 03` |
 | 6f | Vibration range | `9/0 00 01..05` | ✅ | 19:25: 1 accepted (reads back 1). 4 and 5 ignored (read back stays 3). **Range 1–3, 3 is the maximum** | `TX 09 00 00 05` → `RX 09 00 01 03` |
 | 7 | Sleep | `7/4`, `7/7`, `7/8` | ⬜ | Raw dump; format unknown until a recorded night | |
-| 7b | SpO2 spot | `1/11 01` → `1/11 <percent>` | ⬜ | In the app (Measure tab), bytes as captured. No stop command captured; values outside 70–100 count as no reading | `RX FD DA 10 07 01 0B 61` |
-| 7c | Stress spot | `1/14 01` → `1/14 <score>` | ⬜ | In the app (Measure tab), bytes as captured. 0 and > 100 count as no reading | `RX FD DA 10 07 01 0E 2D` |
-| 7d | HR log | `2/15 <day> <page>` | ⬜ | Day 0 = today … 6 (Da Halo asks 0–6). 146-byte reply = `[day, page]` + 144 five-minute slots; days with no log answer just `[day, page]` (2 bytes, seen for days 1–6) | `RX 02 0F 03 00` |
+| 7b | SpO2 spot | `1/11 01` → `1/11 <percent>` | ✅ | 19:45: 97 % after 45 s (Da Halo: 43 s). No stop command captured; values outside 70–100 count as no reading | `RX FD DA 10 07 01 0B 61` |
+| 7c | Stress spot | `1/14 01` → `1/14 <score>` | ✅ | 19:47: 35 after 31 s (Da Halo: 31 s). 0 and > 100 count as no reading | `RX FD DA 10 07 01 0E 2D` |
+| 7d | HR log | `2/15 <day> <page>` | ✅ | 19:45 sync: page 1 slot 34 (14:50, band put on) to slot 91 (19:35, last full slot before 19:45), 55 values 65–119 bpm. Day 0 = today … 6 (Da Halo asks 0–6). 146-byte reply = `[day, page]` + 144 five-minute slots; days with no log answer just `[day, page]` (2 bytes, seen for days 1–6) | `RX 02 0F 03 00` |
 | 8 | Read-only probe | `3/3`, `3/4`, `3/6`, `2/6`, `2/15 00 01`, `9/1 03`, `7/4` | ⬜ | | |
 | 9 | Steps push | notify `FDD1` | ✅ | Every ~1 s while walking: steps, metres, kcal as 3× LE uint24, like classic `FEE1` | `6E 03 00 4C 02 00 30 00 00` = 878 steps, 588 m, 48 kcal |
 | 10 | Alarm actually wakes me | | ⚠️ | 18:42 and 19:07 alarms rang. Stops by itself after a few buzzes; no dismiss on the band. Too easy to sleep through on its own | |

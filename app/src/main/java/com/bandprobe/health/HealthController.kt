@@ -384,23 +384,37 @@ class HealthController(
 
     // ------------------------------------------------------------------ vibration + find
 
-    fun setVibration(level: Int) {
-        if (!client.isReady || !isCrp) return
-        scope.launch {
-            runCatching {
-                client.send(CrpProtocol.setVibration(level), null)
-                delay(300)
-                val f = client.send(CrpProtocol.queryVibration(), ResponseSpec(3_000) { CrpProtocol.isVibrationReply(it) })
-                f?.let { r -> _today.update { it.copy(vibration = CrpProtocol.decodeVibration(r)) } }
-                buzz(1_500)
-            }.onFailure { log.warn("vibration: ${it.message}") }
+    private val _buzzing = MutableStateFlow(false)
+    /** True while a Find / vibration-preview buzz runs; the buttons are disabled meanwhile. */
+    val buzzing: StateFlow<Boolean> = _buzzing.asStateFlow()
+    private var buzzJob: Job? = null
+
+    /** One buzz job at a time: 19:45 log showed 12 taps in 2 s each starting their own 9/2 on/off pair. */
+    private fun buzzOnce(block: suspend () -> Unit) {
+        if (!client.isReady || !isCrp || buzzJob?.isActive == true) return
+        buzzJob = scope.launch {
+            _buzzing.value = true
+            try {
+                block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log.warn("buzz: ${e.message}")
+            } finally {
+                _buzzing.value = false
+            }
         }
     }
 
-    fun findBand() {
-        if (!client.isReady || !isCrp) return
-        scope.launch { runCatching { buzz(3_500) } }
+    fun setVibration(level: Int) = buzzOnce {
+        client.send(CrpProtocol.setVibration(level), null)
+        delay(300)
+        val f = client.send(CrpProtocol.queryVibration(), ResponseSpec(3_000) { CrpProtocol.isVibrationReply(it) })
+        f?.let { r -> _today.update { it.copy(vibration = CrpProtocol.decodeVibration(r)) } }
+        buzz(1_500)
     }
+
+    fun findBand() = buzzOnce { buzz(3_500) }
 
     private suspend fun buzz(ms: Long) {
         client.send(CrpProtocol.findDevice(true), null)

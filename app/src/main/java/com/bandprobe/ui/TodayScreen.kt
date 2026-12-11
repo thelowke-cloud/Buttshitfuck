@@ -169,6 +169,7 @@ private fun BandCard(vm: ProbeViewModel, goTo: (Tab) -> Unit) {
     val today by vm.health.today.collectAsState()
     val state by vm.client.state.collectAsState()
     val ready = state == ConnState.Ready
+    val buzzing by vm.health.buzzing.collectAsState()
     HealthCard("Band") {
         Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
             Stat("Battery", today.battery?.let { "$it %" + if (today.charging) " ⚡" else "" } ?: "–")
@@ -180,14 +181,14 @@ private fun BandCard(vm: ProbeViewModel, goTo: (Tab) -> Unit) {
             for (l in 1..3) {
                 FilterChip(
                     selected = today.vibration == l,
-                    enabled = ready,
+                    enabled = ready && !buzzing,
                     onClick = { vm.health.setVibration(l) },
                     label = { Text(listOf("Gentle", "Medium", "Strong")[l - 1]) },
                 )
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = vm.health::findBand, enabled = ready) { Text("📳 Find band") }
+            OutlinedButton(onClick = vm.health::findBand, enabled = ready && !buzzing) { Text(if (buzzing) "📳 Buzzing…" else "📳 Find band") }
             OutlinedButton(onClick = { goTo(Tab.ALARMS) }) { Text("⏰ Alarms") }
         }
         if (today.syncProblems.isNotEmpty()) {
