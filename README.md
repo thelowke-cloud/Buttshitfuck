@@ -1,0 +1,116 @@
+# Band Probe
+
+A small personal Android lab tool that talks **directly over Bluetooth LE** to the
+**LC116** screenless fitness band (Shenzhen Lookcare; vendor app *Da Halo*, a rebrand of
+*Da Fit*, so it uses the **Moyoung protocol**). The goal is to find out which features can be
+controlled without the vendor app, then move the working parts into **Budík**.
+
+Function over looks. Every button either shows a result or a clear error, and the raw frames
+are always in the log panel.
+
+> Contains logic ported from [Gadgetbridge](https://codeberg.org/Freeyourgadget/Gadgetbridge)'s
+> Moyoung driver (AGPL-3.0). For private, personal use: keep this repository private.
+
+## Build
+
+Requirements: JDK 17+ and the Android SDK (platform 36). Point Gradle at the SDK with
+`local.properties` (`sdk.dir=/path/to/Android/Sdk`) or `ANDROID_HOME`.
+
+```sh
+./gradlew assembleDebug          # -> app/build/outputs/apk/debug/app-debug.apk
+./gradlew testDebugUnitTest      # protocol encode/decode unit tests
+```
+
+Stack: Kotlin 2.2, AGP 8.13, Gradle 8.14, Jetpack Compose (Material 3), minSdk 26,
+compile/target SDK 36. No internet permission, no analytics, no background service.
+
+## Install
+
+```sh
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+Or copy `app-debug.apk` to the phone and open it (allow "install unknown apps" for the file
+manager you use).
+
+## Use
+
+1. **Force-stop Da Halo first** (Settings → Apps → Da Halo → Force stop). Only one app can
+   hold the band's connection. Also make sure Gadgetbridge isn't connected to it.
+2. Open Band Probe and grant the Bluetooth permissions (Android 12+: *Nearby devices*;
+   Android 8–11: location, which old Android needs for BLE scans).
+3. **Scan**. Devices named `LC116` are marked ★ and sorted first. Tap one to connect. Or type
+   the MAC in the "connect directly" field (pre-filled with the unit's `D9:D3:A7:41:71:55`).
+4. On connect the app discovers services, requests MTU 512, enables notifications on `FEE3`
+   (data in), `FEE1` (steps), battery and heart rate, reads Device Information and detects the
+   protocol version from the manufacturer name (`MOYOUNG` → V1, `MOYOUNG-V2` → V2). The
+   connection card shows the detected version, MTU, write-chunk size and firmware strings.
+
+### Buttons
+
+| Button | What it sends | What you should see |
+|---|---|---|
+| **Read battery** | GATT read of Battery Level `0x2A19` | `NN%` (values > 100 mean charging; the app subtracts 100) |
+| **Read device info** | GATT reads of `0x180A` (manufacturer, model, firmware, software, hardware, serial) | the strings, plus detected protocol, MTU, chunk size |
+| **Sync time** | `0x31` + 4-byte "GMT+8" timestamp + `08`, using Europe/Prague wall-clock time | "sent …"; the band doesn't necessarily answer set commands |
+| **Vibrate** | `0x61` (find band), empty payload | the band buzzes a few times on its own |
+| **Buzz ×5 (3 s gaps)** | `0x61` five times, 3 s apart. **Stop** cancels | count the buzzes: tells us whether rapid repeats work (for "buzz until dismissed") |
+| **Live heart rate** Start/Stop | `0x6D 00` start, `0x6D FF` stop; re-triggers after each result like Gadgetbridge. Also listens to the standard HR profile `0x2A37` | bpm as it arrives (first value can take ~30 s). After 45 s without a value it says so and retries |
+| **Set alarm** | slot, time, weekday chips, on/off. Protocol: `0x11` (legacy), `0xB9 05 00` (newer), or both (Gadgetbridge's default). No weekdays = one-shot at the next occurrence. Reads the alarms back afterwards to verify | the bytes sent, then ✅ read-back matches / ⚠️ differs / ⚠️ read-back failed |
+| **Delete slot** | `0xB9 05 02 slot` (Gadgetbridge uses it for unused slots) | "sent" |
+| **Read alarms** | `0x21`; accepts a `0x21` list or a `0xB9 15 04 …` list | decoded alarms with raw bytes |
+| **Sync sleep** | `0x32` (today), `0x33 03` (yesterday), `0x33 04` (day before), one at a time, 30 s timeout each | per-request result, sessions with start/end, time asleep, per-stage totals, raw bytes; "Last night" timeline (awake / REM / light / deep) |
+| **Run fetch replica** | every request Gadgetbridge's activity fetch sends (`0x33 03/04`, `0x32`, `0x33 01/02`, read `FEE1`, `0x37`, `0x35 00`), one at a time, 10 s timeout each | ✅/❌ per request. Gadgetbridge waits for 3 sleep + 3 steps answers with no timeout, so any ❌ among the first six explains its endless "Fetching activity data" |
+
+### Debug overrides (connection card)
+
+* **auto / V1 / V2**: force the frame header style (`FE EA 10 len` vs `FE EA 20+hi len`).
+  Use it if the auto-detected version gets no answers.
+* **Force 20-byte write chunks**: write frames in 20-byte pieces even if a larger MTU was
+  negotiated.
+
+### Log panel
+
+At the bottom, always visible (tap the header to collapse). One line per event:
+
+```
+timestamp | dir | cmd | hex
+16:02:11.384 | TX   | 0x31 SYNC_TIME           | FE EA 20 0A 31 6B 1B AE 03 08   (SYNC_TIME 2026-12-11T16:02:11, V2)
+16:02:11.512 | RX~  | fragment                 | FE EA 20 06 6D 48
+16:02:11.513 | RX   | 0x6D MEASURE_HR          | FE EA 20 06 6D 48
+```
+
+`TX`/`RX` are whole frames, `TX~`/`RX~` single GATT chunks/notifications, `GATT` reads and
+notifications of standard characteristics, `INFO`/`WARN`/`ERR` connection events, timeouts
+and decode problems. Unanswered requests show a `WARN TIMEOUT` line, and frames the band
+sends unprompted show as `unsolicited frame`.
+
+**Copy** puts it on the clipboard (last 200 kB), **Share** sends it as a text file,
+**Save** writes the full log to a file you pick, **Clear** empties it.
+
+## Code layout
+
+```
+app/src/main/java/com/bandprobe/
+  band/                      <- no UI dependencies; copy this package into Budík
+    MoyoungProtocol.kt       pure encode/decode: frames, chunks, reassembly, commands, alarms, battery, HR, steps
+    MoyoungSleep.kt          pure sleep decoding: triples -> entries -> sessions/stage blocks
+    MoyoungClient.kt         Android BLE: scan, connect, discovery, MTU, notifications,
+                             serial GATT ops + serial command queue with timeouts/retries, Flows
+    BleLog.kt                TX/RX/event log as StateFlow
+  ui/                        Compose screen + ViewModel (probe-only)
+app/src/test/java/com/bandprobe/band/   JVM unit tests with byte fixtures
+docs/SNOOP.md                how to capture what Da Halo sends
+tools/parse_snoop.py         decode Moyoung frames from a btsnoop / bug report
+FINDINGS.md                  results table to fill in after testing on the band
+```
+
+`band/` only uses `android.bluetooth` in `MoyoungClient`; the protocol and sleep files are
+plain Kotlin + `java.time` and are covered by unit tests.
+
+## Safety
+
+Only commands that appear in Gadgetbridge's Moyoung driver are implemented. There is **no**
+firmware/OTA, DFU, shutdown (`0x51`), factory-reset or watch-face command anywhere in the app,
+and no free-form "send raw bytes" box. If a feature is missing, capture what Da Halo sends
+first (see [docs/SNOOP.md](docs/SNOOP.md)) and add exactly that.
