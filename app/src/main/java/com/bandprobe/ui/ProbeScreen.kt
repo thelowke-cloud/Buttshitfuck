@@ -255,10 +255,10 @@ private fun WakeCard(vm: ProbeViewModel) {
     if (family != com.bandprobe.band.BandFamily.CRP) return
     SimpleActionCard(
         vm, Action.WAKE,
-        hint = "Phone-driven alarm prototype: 5 s buzz, 2 s pause, repeated until the band counts enough steps (walk, or shake your wrist), you take it off, or 5 min.",
+        hint = "Phone-driven alarm prototype: buzz, pause, repeat until the band counts 20 steps, you take the band off, Stop, or 5 min. The step counter is also read every 2 s and shown in the result.",
     ) {
         Button(onClick = { vm.wakeTest(20) }) { Text("Start (20 steps)") }
-        OutlinedButton(onClick = { vm.wakeTest(10) }) { Text("10 steps") }
+        OutlinedButton(onClick = { vm.wakeTest(20, onMs = 3_000, offMs = 12_000) }) { Text("3 s buzz / 12 s pause") }
         TextButton(onClick = { vm.cancel(Action.WAKE) }) { Text("Stop") }
     }
 }

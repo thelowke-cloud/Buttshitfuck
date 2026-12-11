@@ -268,9 +268,11 @@ class ProbeViewModel(app: Application) : AndroidViewModel(app) {
     fun wakeTest(stepGoal: Int = 20, onMs: Long = 5_000, offMs: Long = 2_000, maxMs: Long = 5 * 60_000L) = run(Action.WAKE) {
         if (!isCrp) throw BandException("Only for CRP bands")
         val t0 = System.currentTimeMillis()
-        var baseline: Int? = runCatching {
+        suspend fun readSteps(): Int? = runCatching {
             MoyoungProtocol.decodeSteps(client.readCharacteristic(com.bandprobe.band.CrpUuids.SERVICE, com.bandprobe.band.CrpUuids.CHAR_STEPS)).steps
         }.getOrNull()
+        var baseline: Int? = readSteps()
+        val trace = StringBuilder()
         var latest = baseline
         var removed = false
         var buzzes = 0
@@ -283,6 +285,18 @@ class ProbeViewModel(app: Application) : AndroidViewModel(app) {
                 },
                 launch(start = CoroutineStart.UNDISPATCHED) {
                     client.incoming.collect { inc -> if (CrpProtocol.decodeWearState(inc.frame) == false) removed = true }
+                },
+                // 19:15 test: no FDD1 push at all while walking during the buzz loop, so also
+                // read the counter every 2 s to see whether it counts but doesn't push.
+                launch {
+                    while (true) {
+                        delay(2_000)
+                        readSteps()?.let { s ->
+                            if (baseline == null) baseline = s
+                            if (s != latest) trace.append(" ${(System.currentTimeMillis() - t0) / 1000}s:$s")
+                            latest = s
+                        }
+                    }
                 },
             )
             suspend fun waitUnlessDone(ms: Long) {
@@ -306,11 +320,12 @@ class ProbeViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         val secs = (System.currentTimeMillis() - t0) / 1000
+        log.info("wake test step counter: start $baseline,${trace.ifEmpty { " no change" }}")
         when {
             walked() >= stepGoal -> "✅ dismissed by ${walked()} steps after $secs s ($buzzes buzzes)"
             removed -> "dismissed: band taken off (3/7 00) after $secs s"
             else -> "⚠️ gave up after $secs s; steps counted: ${walked()}" + if (baseline == null) " (no steps push received)" else ""
-        }
+        } + "\nstep counter: start $baseline," + trace.ifEmpty { " no change" }
     }
 
     private suspend fun buzz(holdMs: Long) {
