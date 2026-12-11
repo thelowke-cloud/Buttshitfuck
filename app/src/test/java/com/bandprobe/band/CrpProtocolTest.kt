@@ -209,7 +209,7 @@ class CrpProtocolTest {
         assertEquals(2, CrpProtocol.decodeVibration(CrpProtocol.decodeFrame(hex("FD DA 10 08 09 00 01 02"))))
         assertEquals(3, CrpProtocol.decodeVibration(CrpProtocol.decodeFrame(hex("FD DA 10 08 09 00 01 03"))))
         assertThrows(ProtocolException::class.java) { CrpProtocol.setVibration(4) }
-        assertThrows(ProtocolException::class.java) { CrpProtocol.setVibration(0) }
+        assertEquals("FD DA 10 08 09 00 00 00", enc(CrpProtocol.setVibration(0))) // off, as Da Halo sent at 22:25
         assertEquals("FD DA 10 08 09 00 00 01", enc(CrpProtocol.setVibration(1)))
         assertThrows(ProtocolException::class.java) { CrpProtocol.setVibration(5) }
     }
@@ -320,5 +320,12 @@ class CrpProtocolTest {
         assertThrows(IllegalArgumentException::class.java) { CrpProtocol.setHrvInterval(3) }
         assertEquals(1, CrpProtocol.decodeHrvInterval(Frame(7, hex("01"), 2)))
         assertEquals("FD DA 10 06 02 04", enc(CrpProtocol.querySedentary()))
+    }
+
+    @Test fun userProfileLayout() {
+        // Layout from Da Halo's 1/0; made-up values here (the real ones are personal).
+        assertEquals("FD DA 10 0B 01 00 B4 4B 1E 01 4B", enc(CrpProtocol.setUserInfo(CrpProtocol.Profile(180, 75, 30, 1, 75))))
+        assertThrows(IllegalArgumentException::class.java) { CrpProtocol.setUserInfo(CrpProtocol.Profile(180, 75, 30, 2, 75)) }
+        assertThrows(IllegalArgumentException::class.java) { CrpProtocol.setUserInfo(CrpProtocol.Profile(250, 75, 30, 0, 75)) }
     }
 }

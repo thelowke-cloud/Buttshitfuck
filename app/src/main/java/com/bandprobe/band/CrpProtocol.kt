@@ -55,6 +55,7 @@ object CrpCmd {
     const val GROUP_ACTION = 9
 
     const val SET_TIME = 1                 // 1/1   [epochLE(4), 8]
+    const val USER_INFO = 0                // 1/0   [height cm, weight kg, age, sex, step length cm]; sent by Da Halo on every connect
     const val MEASURE_HR = 9               // 1/9   [1 start | 0 stop] -> 1/9 [bpm]
     const val MEASURE_SPO2 = 11            // 1/11  [1] -> ~43 s later 1/11 [percent] (Da Halo, 18:47 capture)
     const val MEASURE_STRESS = 14          // 1/14  [1] -> ~31 s later 1/14 [score]   (Da Halo, 18:48 capture)
@@ -88,10 +89,11 @@ object CrpCmd {
     const val VIB_OP_SET = 0
     const val VIB_OP_QUERY = 1
     /**
-     * 2 and 3 seen from Da Halo; 1 accepted and read back (2026-12-11 19:25). 4 and 5 were tried
-     * at the user's request: the band ignored them and kept 3, so 3 is the maximum.
+     * 2 and 3 seen from Da Halo; 1 accepted and read back (2026-12-11 19:25). 0 = off (Da Halo,
+     * 22:25:07, "silent" in its settings). 4 and 5 were tried at the user's request: the band
+     * ignored them and kept 3, so 3 is the maximum.
      */
-    val VIBRATION_LEVELS = 1..3
+    val VIBRATION_LEVELS = 0..3
 
     const val ALARM_OP_SET = 0
     const val ALARM_OP_LIST = 3
@@ -103,6 +105,7 @@ object CrpCmd {
      */
     val ALLOWED: Set<Pair<Int, Int>> = setOf(
         GROUP_DEVICE to SET_TIME,
+        GROUP_DEVICE to USER_INFO,
         GROUP_DEVICE to MEASURE_HR,
         GROUP_DEVICE to SEDENTARY,
         GROUP_DEVICE to HR_ALERT,
@@ -348,6 +351,19 @@ object CrpProtocol {
         if (p.size != 2 && p.size != 2 + 144) throw ProtocolException("2/15 reply has ${p.size} bytes, expected 2 or 146")
         val bpm = IntArray(144) { i -> (p.getOrNull(2 + i)?.toInt()?.and(0xFF) ?: 0).let { if (it in 30..220) it else 0 } }
         return HrTimelinePage(p[0].toInt() and 0xFF, p[1].toInt() and 0xFF, bpm)
+    }
+
+    /**
+     * 1/0 user profile, as Da Halo sends it on every connect: height, weight, age, sex, step
+     * length. The band uses it for distance and calories. Sex: classic Moyoung uses the same byte;
+     * which of 0/1 is male is not confirmed for the LC116.
+     */
+    data class Profile(val heightCm: Int, val weightKg: Int, val age: Int, val sex: Int, val stepCm: Int)
+
+    fun setUserInfo(p: Profile): Command {
+        require(p.heightCm in 100..230 && p.weightKg in 30..200 && p.age in 10..99 && p.sex in 0..1 && p.stepCm in 30..120) { "profile out of range" }
+        val b = byteArrayOf(p.heightCm.toByte(), p.weightKg.toByte(), p.age.toByte(), p.sex.toByte(), p.stepCm.toByte())
+        return Command(CrpCmd.USER_INFO, b, "USER_INFO", CrpCmd.GROUP_DEVICE)
     }
 
     // ---- band-side settings (Da Halo captures, 2026-12-11 18:47 and 22:24–22:25 Prague) ----

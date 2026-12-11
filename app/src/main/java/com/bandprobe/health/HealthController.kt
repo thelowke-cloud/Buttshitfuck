@@ -183,6 +183,24 @@ class HealthController(
         }
     }
 
+    private val _profile = MutableStateFlow(loadProfile())
+    /** Your body data, kept on this phone and sent to the band (1/0) like Da Halo does. Null = not set. */
+    val profile: StateFlow<CrpProtocol.Profile?> = _profile.asStateFlow()
+
+    private fun loadProfile(): CrpProtocol.Profile? {
+        val h = prefs.getInt("p_height", 0)
+        if (h == 0) return null
+        return CrpProtocol.Profile(h, prefs.getInt("p_weight", 0), prefs.getInt("p_age", 0), prefs.getInt("p_sex", 0), prefs.getInt("p_step", 0))
+    }
+
+    fun setProfile(p: CrpProtocol.Profile) {
+        CrpProtocol.setUserInfo(p) // validates
+        prefs.edit().putInt("p_height", p.heightCm).putInt("p_weight", p.weightKg).putInt("p_age", p.age)
+            .putInt("p_sex", p.sex).putInt("p_step", p.stepCm).apply()
+        _profile.value = p
+        if (client.isReady && isCrp) changeBandSetting("Profile") { CrpProtocol.setUserInfo(p) }
+    }
+
     fun setSedentary(s: CrpProtocol.Sedentary) = changeBandSetting("Sedentary reminder") { CrpProtocol.setSedentary(s) }
     fun setHrAlert(a: CrpProtocol.HrAlert) = changeBandSetting("Heart-rate alert") { CrpProtocol.setHrAlert(a) }
     fun setHrvInterval(code: Int) = changeBandSetting("HRV interval") { CrpProtocol.setHrvInterval(code) }
@@ -299,6 +317,7 @@ class HealthController(
                 }
                 step("Alarms") { loadAlarms() }
                 step("Band settings") { readBandSettings() }
+                _profile.value?.let { p -> step("Profile") { client.send(CrpProtocol.setUserInfo(p), null) } }
             }
         }
         _today.update { it.copy(syncing = null, lastSync = Instant.now(), syncProblems = problems) }

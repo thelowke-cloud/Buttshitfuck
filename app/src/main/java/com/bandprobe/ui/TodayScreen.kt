@@ -180,15 +180,20 @@ private fun BandCard(vm: ProbeViewModel, goTo: (Tab) -> Unit) {
         }
         Text("Vibration strength", style = MaterialTheme.typography.labelLarge)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            for (l in 1..3) {
+            for (l in 0..3) {
                 FilterChip(
                     selected = today.vibration == l,
                     enabled = ready && !buzzing,
                     onClick = { vm.health.setVibration(l) },
-                    label = { Text(listOf("Gentle", "Medium", "Strong")[l - 1]) },
+                    label = { Text(listOf("Off", "Gentle", "Medium", "Strong")[l]) },
                 )
             }
         }
+        if (today.vibration == 0) Text(
+            "Vibration is off: the band's alarms and reminders may not buzz. Tap Find band to check.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+        )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick = vm.health::findBand, enabled = ready && !buzzing) { Text(if (buzzing) "📳 Buzzing…" else "📳 Find band") }
             OutlinedButton(onClick = { goTo(Tab.ALARMS) }) { Text("⏰ Alarms") }
@@ -257,6 +262,8 @@ private fun SettingsCard(vm: ProbeViewModel, notificationsOk: Boolean, requestNo
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
             modifier = Modifier.fillMaxWidth(),
         )
+        ProfileSection(vm)
+        HorizontalDivider()
         Toggle("Step goal reached", s.notifyGoal) { v -> vm.health.updateSettings { it.copy(notifyGoal = v) } }
         Toggle("Band battery low (20 %)", s.notifyBattery) { v -> vm.health.updateSettings { it.copy(notifyBattery = v) } }
         Toggle("Band taken off the wrist", s.notifyWear) { v -> vm.health.updateSettings { it.copy(notifyWear = v) } }
@@ -339,4 +346,56 @@ private fun BatteryOptimizationRow() {
                 .onFailure { ctx.startActivity(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
         }) { Text("Don't let Android pause the app") }
     }
+}
+
+/**
+ * Height, weight, age, sex and step length, sent to the band (1/0) for its distance and
+ * calorie numbers, as Da Halo does on every connect. Kept on this phone only.
+ */
+@Composable
+private fun ProfileSection(vm: ProbeViewModel) {
+    val p by vm.health.profile.collectAsState()
+    var height by remember(p) { mutableStateOf(p?.heightCm?.toString() ?: "") }
+    var weight by remember(p) { mutableStateOf(p?.weightKg?.toString() ?: "") }
+    var age by remember(p) { mutableStateOf(p?.age?.toString() ?: "") }
+    var step by remember(p) { mutableStateOf(p?.stepCm?.toString() ?: "") }
+    var sex by remember(p) { mutableStateOf(p?.sex ?: 1) }
+    Text("Your body (for the band's distance and calories)", style = MaterialTheme.typography.labelLarge)
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        NumberField("Height cm", height, Modifier.weight(1f)) { height = it }
+        NumberField("Weight kg", weight, Modifier.weight(1f)) { weight = it }
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        NumberField("Age", age, Modifier.weight(1f)) { age = it }
+        NumberField("Step cm", step, Modifier.weight(1f)) { step = it }
+    }
+    Choice("Sex", listOf(1, 0), sex, { if (it == 1) "Male" else "Female" }) { sex = it }
+    val new = runCatching {
+        com.bandprobe.band.CrpProtocol.Profile(height.toInt(), weight.toInt(), age.toInt(), sex, step.toInt())
+            .also { com.bandprobe.band.CrpProtocol.setUserInfo(it) }
+    }.getOrNull()
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        height.toIntOrNull()?.takeIf { it in 100..230 }?.let { h ->
+            androidx.compose.material3.TextButton(onClick = { step = (h * 0.415).toInt().toString() }) { Text("Step from height") }
+        }
+        Button(onClick = { new?.let(vm.health::setProfile) }, enabled = new != null && new != p) { Text(if (p == null) "Save & send" else "Update band") }
+    }
+    Text(
+        if (p == null) "Not set: the band uses whatever Da Halo sent last."
+        else "Sent to the band on every sync. Stays on this phone.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+@Composable
+private fun NumberField(label: String, value: String, modifier: Modifier, onChange: (String) -> Unit) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = { onChange(it.filter(Char::isDigit).take(3)) },
+        label = { Text(label) },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        modifier = modifier,
+    )
 }
