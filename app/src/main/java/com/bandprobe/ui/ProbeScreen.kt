@@ -79,12 +79,14 @@ fun ProbeScreen(vm: ProbeViewModel, permissionsOk: Boolean, requestPermissions: 
             if (state !is ConnState.Ready) {
                 item { ScanCard(vm, state) }
             } else {
+                item { HandshakeCard(vm) }
                 item { SimpleActionCard(vm, Action.BATTERY) { Button(onClick = vm::readBattery) { Text("Read battery") } } }
                 item { SimpleActionCard(vm, Action.INFO) { Button(onClick = vm::readInfo) { Text("Read device info") } } }
                 item { SimpleActionCard(vm, Action.TIME) { Button(onClick = vm::syncTime) { Text("Sync time") } } }
                 item {
                     SimpleActionCard(vm, Action.FIND) {
-                        Button(onClick = vm::findBand) { Text("Vibrate") }
+                        Button(onClick = { vm.findBand() }) { Text("Vibrate") }
+                        OutlinedButton(onClick = { vm.findBand(15_000) }) { Text("Hold 15 s") }
                         OutlinedButton(onClick = vm::buzzFive) { Text("Buzz ×5 (3 s gaps)") }
                         TextButton(onClick = { vm.cancel(Action.FIND) }) { Text("Stop") }
                     }
@@ -96,7 +98,7 @@ fun ProbeScreen(vm: ProbeViewModel, permissionsOk: Boolean, requestPermissions: 
                 item {
                     SimpleActionCard(
                         vm, Action.FETCH,
-                        hint = "Sends each request Gadgetbridge's activity fetch sends, one at a time with 10 s timeouts, to show which one the LC116 never answers.",
+                        hint = "Classic band: each request Gadgetbridge's activity fetch sends, one at a time with 10 s timeouts. CRP band (LC116): read-only queries Da Halo uses.",
                     ) { Button(onClick = vm::gbFetchReplica) { Text("Run fetch replica") } }
                 }
             }
@@ -226,8 +228,34 @@ private fun ScanCard(vm: ProbeViewModel, state: ConnState) {
                 Spacer(Modifier.width(8.dp))
                 Button(onClick = { vm.connect(mac) }, enabled = !busy) { Text("Connect") }
             }
+            Spacer(Modifier.height(6.dp))
+            BindKeyField(vm)
         }
     }
+}
+
+@Composable
+private fun BindKeyField(vm: ProbeViewModel) {
+    val key by vm.bindKey.collectAsState()
+    OutlinedTextField(
+        value = key,
+        onValueChange = vm::setBindKey,
+        singleLine = true,
+        label = { Text("CRP key (8 digits from the Da Halo capture)") },
+        keyboardOptions = KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number),
+        modifier = Modifier.fillMaxWidth(),
+    )
+}
+
+@Composable
+private fun HandshakeCard(vm: ProbeViewModel) {
+    val family by vm.client.family.collectAsState()
+    if (family != com.bandprobe.band.BandFamily.CRP) return
+    SimpleActionCard(
+        vm, Action.HANDSHAKE,
+        hint = "Runs automatically on connect when a key is set. Without it the LC116 ignores HR, find, alarms and history.",
+        extra = { BindKeyField(vm) },
+    ) { Button(onClick = vm::handshake) { Text("Run handshake") } }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -297,9 +325,8 @@ private fun AlarmCard(vm: ProbeViewModel) {
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             if (family == com.bandprobe.band.BandFamily.CRP) {
                 Text(
-                    "This band uses the CRP protocol. Its alarm command is unknown, so these buttons send nothing. " +
-                        "Capture Da Halo setting an alarm (docs/SNOOP.md).",
-                    color = MaterialTheme.colorScheme.error,
+                    "CRP (LC116): 9/1 alarm from the Da Halo capture. Weekly alarms only (pick at least one day). " +
+                        "Mode chips are ignored. Delete isn't captured: set the slot OFF instead.",
                     style = MaterialTheme.typography.bodySmall,
                 )
             }

@@ -4,7 +4,10 @@ Use this when a feature isn't in Gadgetbridge or doesn't work on the LC116. Andr
 every Bluetooth packet; we record Da Halo doing the action once, then decode the frames with
 `tools/parse_snoop.py` and copy exactly what it sends.
 
-**Priority for the LC116: alarms.** The LC116 uses the CRP protocol (service `FDDA`), and no
+**Done 2026-12-11** (alarm set, HR, find, sync; see FINDINGS.md). Still wanted: turning an alarm off,
+deleting one, a one-shot alarm, and a sync after a night of wearing the band (sleep format).
+
+**Original priority for the LC116: alarms.** The LC116 uses the CRP protocol (service `FDDA`), and no
 public source has the CRP alarm command. One capture of Da Halo setting an alarm is all we
 need. Best capture, in this order, noting the clock time of each step:
 

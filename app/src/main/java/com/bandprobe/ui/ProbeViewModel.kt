@@ -24,6 +24,8 @@ import com.bandprobe.band.toHex
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -35,6 +37,7 @@ import java.time.LocalDateTime
 import java.time.ZoneId
 
 enum class Action(val title: String) {
+    HANDSHAKE("Key handshake (1/41, CRP)"),
     BATTERY("Read battery"),
     INFO("Device info / firmware"),
     TIME("Sync time (Europe/Prague)"),
@@ -70,6 +73,17 @@ class ProbeViewModel(app: Application) : AndroidViewModel(app) {
     private val _uiError = MutableStateFlow<String?>(null)
     val uiError: StateFlow<String?> = _uiError.asStateFlow()
 
+    private val prefs = app.getSharedPreferences("bandprobe", android.content.Context.MODE_PRIVATE)
+    private val _bindKey = MutableStateFlow(prefs.getString(PREF_BIND_KEY, "") ?: "")
+    /** The 8-digit key Da Halo sends in 1/41 (read it from your own capture). Stored on this phone only. */
+    val bindKey: StateFlow<String> = _bindKey.asStateFlow()
+
+    fun setBindKey(k: String) {
+        val v = k.filter(Char::isDigit).take(8)
+        _bindKey.value = v
+        prefs.edit().putString(PREF_BIND_KEY, v).apply()
+    }
+
     private val jobs = mutableMapOf<Action, Job>()
     private var hrJob: Job? = null
 
@@ -95,6 +109,10 @@ class ProbeViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 client.connect(address)
+                if (isCrp) {
+                    if (_bindKey.value.length == 8) handshake()
+                    else set(Action.HANDSHAKE, false, "No key set. The LC116 ignores HR, find, alarms and history until it gets the key Da Halo sends (1/41).")
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -111,6 +129,32 @@ class ProbeViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setVersionOverride(v: MoyoungClient.VersionOverride) { client.versionOverride = v }
     fun setForce20(b: Boolean) { client.force20ByteChunks = b }
+
+    // ---------------------------------------------------------------- 0. CRP key handshake
+
+    /**
+     * Replays Da Halo's opening handshake from the 2026-12-11 capture: 1/41 [00] (state), then
+     * 1/41 [01, 08, key]. Da Halo got [00 01] and, with its current key, [01 00]. Its other
+     * steps (10/11, 1/41 [02], an older key) are not replayed: their meaning is unknown.
+     */
+    fun handshake() = run(Action.HANDSHAKE) {
+        if (!isCrp) throw BandException("Only for CRP bands (service FDDA)")
+        val key = _bindKey.value
+        if (key.length != 8) throw BandException("Enter the 8-digit key from the Da Halo capture first")
+        val out = StringBuilder()
+        val q = CrpProtocol.queryBindState()
+        val s = client.send(q, ResponseSpec(3_000) { it.group == 1 && it.cmd == CrpCmd.BIND_KEY && it.payload.firstOrNull()?.toInt() == 0 })
+        out.appendLine("state 1/41 00 → ${s?.payload?.toHex()}  (Da Halo got 00 01)")
+        val k = CrpProtocol.presentBindKey(key)
+        val r = client.send(k, ResponseSpec(3_000) { it.group == 1 && it.cmd == CrpCmd.BIND_KEY && it.payload.firstOrNull()?.toInt() == 1 })
+        val res = r?.payload?.getOrNull(1)?.toInt()
+        out.append("key → ${r?.payload?.toHex()}  " + when (res) {
+            0 -> "(01 00: same answer Da Halo got before everything worked)"
+            1 -> "(01 01: Da Halo got this for its OLD key, then switched keys. Check the key)"
+            else -> "(unexpected)"
+        })
+        out.toString()
+    }
 
     // ---------------------------------------------------------------- 1. battery
 
@@ -161,22 +205,36 @@ class ProbeViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------------------------------------------------------- 4. find / buzz
 
-    fun findBand() = run(Action.FIND) {
-        val cmd = findCommand()
-        val resp = client.send(cmd, if (isCrp) ResponseSpec.crp(cmd, 1_500, optional = true) else ResponseSpec.sameCmd(MoyoungCmd.FIND_MY_WATCH, 1_500, optional = true))
-        "find command sent. Did the band vibrate?" + responseNote(resp)
+    /**
+     * Classic: one 0x61. CRP: 9/2 [01], wait [holdMs], 9/2 [00]: Da Halo stopped it after 3.5 s.
+     * "Stop" cancels the wait and still sends the off command.
+     */
+    fun findBand(holdMs: Long = 3_500) = run(Action.FIND) {
+        if (!isCrp) {
+            val resp = client.send(MoyoungProtocol.findBand(), ResponseSpec.sameCmd(MoyoungCmd.FIND_MY_WATCH, 1_500, optional = true))
+            return@run "find command sent. Did the band vibrate?" + responseNote(resp)
+        }
+        buzz(holdMs)
+        "9/2 on, ${holdMs / 1000.0} s, 9/2 off. Did it vibrate the whole time?"
     }
 
     fun buzzFive() = run(Action.FIND) {
         for (i in 1..5) {
             set(Action.FIND, null, "buzz $i/5…", running = true)
-            client.send(findCommand(), null)
+            if (isCrp) buzz(1_500) else client.send(MoyoungProtocol.findBand(), null)
             if (i < 5) delay(3_000)
         }
-        "5 find commands sent, 3 s apart. Count the buzzes you felt."
+        "5 buzzes sent, 3 s apart. Count the buzzes you felt."
     }
 
-    private fun findCommand(): Command = if (isCrp) CrpProtocol.findDevice(true) else MoyoungProtocol.findBand()
+    private suspend fun buzz(holdMs: Long) {
+        client.send(CrpProtocol.findDevice(true), null)
+        try {
+            delay(holdMs)
+        } finally {
+            withContext(NonCancellable) { runCatching { client.send(CrpProtocol.findDevice(false), null) } }
+        }
+    }
 
     fun cancel(action: Action) {
         jobs[action]?.cancel()
@@ -265,16 +323,33 @@ class ProbeViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------------------------------------------------------- 6/7. alarms
 
-    /** No alarm command is known for CRP bands: refuse instead of guessing bytes. */
-    private fun requireAlarmSupport() {
-        if (isCrp) throw BandException(
-            "This band speaks CRP (service FDDA). No CRP alarm command is known (not in Gadgetbridge or PulseLoop), " +
-                "so nothing was sent. Capture Da Halo setting an alarm (docs/SNOOP.md) and send me the btsnoop log.",
-        )
+    private suspend fun crpAlarmList(cmd: Command): Pair<Frame, List<BandAlarm>> {
+        val f = client.send(cmd, ResponseSpec(5_000) { CrpProtocol.isAlarmList(it) }, attempts = 2)
+            ?: throw BandException("no 9/1 alarm list")
+        return try {
+            f to CrpProtocol.decodeAlarmList(f)
+        } catch (e: ProtocolException) {
+            throw BandException("could not decode alarm list (${e.message}); raw ${f.payload.toHex()}")
+        }
+    }
+
+    private suspend fun setAlarmCrp(alarm: BandAlarm): String {
+        val c = try {
+            CrpProtocol.setAlarm(alarm)
+        } catch (e: ProtocolException) {
+            throw BandException(e.message ?: "refused")
+        }
+        val (f, list) = crpAlarmList(c)
+        val back = list.firstOrNull { it.slot == alarm.slot }
+        return "wrote: ${alarm.describe()}\n9/1 payload ${c.payload.toHex()}\nband list: ${f.payload.toHex()}\n" + when {
+            back == null -> "⚠️ band reports no slot ${alarm.slot} (${list.size} alarm(s))"
+            back == alarm -> "✅ band confirms: ${back.describe()}"
+            else -> "⚠️ band reports: ${back.describe()}"
+        } + if (!alarm.enabled) "\n(turning an alarm OFF wasn't captured; same command with the enabled byte 0)" else ""
     }
 
     fun setAlarm(slot: Int, hour: Int, minute: Int, days: Set<DayOfWeek>, enabled: Boolean, mode: AlarmMode) = run(Action.SET_ALARM) {
-        requireAlarmSupport()
+        if (isCrp) return@run setAlarmCrp(BandAlarm(slot, enabled, hour, minute, days))
         val now = LocalDateTime.now(PRAGUE)
         val alarm = BandAlarm(
             slot, enabled, hour, minute, days,
@@ -309,15 +384,14 @@ class ProbeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun deleteAlarm(slot: Int) = run(Action.SET_ALARM) {
-        requireAlarmSupport()
+        if (isCrp) throw BandException("Deleting wasn't captured from Da Halo, so nothing was sent. Set the slot OFF instead.")
         val c = MoyoungProtocol.deleteAlarmAdvanced(slot)
         val r = client.send(c, ResponseSpec.sameCmd(MoyoungCmd.ADVANCED_QUERY, 1_500, optional = true))
         "delete slot $slot sent (${c.payload.toHex()})" + responseNote(r)
     }
 
     fun readAlarms() = run(Action.READ_ALARMS) {
-        requireAlarmSupport()
-        val list = queryAlarmList()
+        val list = if (isCrp) crpAlarmList(CrpProtocol.queryAlarms()).second else queryAlarmList()
         if (list.isEmpty()) "band returned an empty alarm list"
         else list.joinToString("\n") { it.describe() }
     }
@@ -336,38 +410,30 @@ class ProbeViewModel(app: Application) : AndroidViewModel(app) {
 
     fun syncSleep() = run(Action.SLEEP) { if (isCrp) syncSleepCrp() else syncSleepClassic() }
 
+    /**
+     * What Da Halo's sync polls on the LC116: 7/4, 7/7, 7/8. In the capture they were all zeros
+     * (no night recorded yet), so the format is unknown: show raw bytes only.
+     */
     private suspend fun syncSleepCrp(): String {
-        val now = LocalDateTime.now(PRAGUE)
-        val sessions = mutableListOf<SleepSession>()
+        _sleepSessions.value = emptyList()
         val out = StringBuilder()
-        if (CrpProtocol.nearSleepRollover(now)) {
-            out.appendLine("⚠️ within 5 min of 20:00, when the band's sleep day turns over; dates may be off by one")
-        }
-        for (day in 0..2) {
-            val cmd = CrpProtocol.querySleep(day)
-            val label = "CRP day $day (2/14 ${"%02X".format(day)})"
-            set(Action.SLEEP, null, out.toString() + "requesting $label…", running = true)
-            val frame = try {
-                client.send(cmd, ResponseSpec.crp(cmd, SLEEP_TIMEOUT_MS))
-            } catch (e: BandException) {
-                out.appendLine("❌ $label: ${e.message}")
-                continue
-            } ?: continue
+        var answered = 0
+        for (c in listOf(CrpCmd.SLEEP_LIST, CrpCmd.SLEEP_7_7, CrpCmd.SLEEP_7_8)) {
+            val cmd = CrpProtocol.querySleep7(c)
+            set(Action.SLEEP, null, out.toString() + "requesting 7/$c…", running = true)
             try {
-                val (_, entries) = CrpProtocol.parseSleep(frame.payload, now)
-                val s = MoyoungSleep.buildSession(entries, label)
-                if (s == null) {
-                    out.appendLine("✅ $label: no sleep recorded (raw ${frame.payload.toHex()})")
-                } else {
-                    sessions += s
-                    appendSession(out, label, s, frame)
-                }
-            } catch (e: ProtocolException) {
-                out.appendLine("⚠️ $label: parse failed (${e.message})")
-                out.appendLine("     raw ${frame.label} ${frame.payload.toHex()}")
+                val f = client.send(cmd, ResponseSpec.crp(cmd, SLEEP_TIMEOUT_MS)) ?: continue
+                answered++
+                val empty = f.payload.all { it.toInt() == 0 }
+                out.appendLine("✅ 7/$c: ${f.payload.size} B${if (empty) " (all zeros: nothing recorded)" else ""}")
+                out.appendLine("     raw ${f.payload.toHex()}")
+            } catch (e: BandException) {
+                out.appendLine("❌ 7/$c: ${e.message}")
             }
         }
-        return finishSleep(out, sessions)
+        if (answered == 0) throw BandException(out.toString().trim() + "\n(Did the key handshake run?)")
+        out.append("Sleep format unknown until there's a night with data: wear it overnight, then Sync and share the log.")
+        return out.toString()
     }
 
     private fun appendSession(out: StringBuilder, label: String, s: SleepSession, frame: Frame) {
@@ -431,7 +497,7 @@ class ProbeViewModel(app: Application) : AndroidViewModel(app) {
         if (isCrp) out.appendLine(
             "This band speaks CRP (FDDA), not classic Moyoung (FEEA). Gadgetbridge writes its fetch requests " +
                 "to FEE2, which this band doesn't have, then waits for answers with no timeout: that is the 20-min hang. " +
-                "Below: read-only CRP queries instead.",
+                "Below: read-only CRP queries Da Halo uses. Run the key handshake first or most of them stay silent.",
         )
         val steps = if (isCrp) crpProbeSteps() else listOf(
             Step("0x33 03 sleep yesterday") { frameInfo(MoyoungProtocol.syncPast(3)) },
@@ -460,14 +526,17 @@ class ProbeViewModel(app: Application) : AndroidViewModel(app) {
         out.toString()
     }
 
-    /** Read-only CRP queries: what the band reports about itself, nothing is changed. */
+    /** Read-only CRP queries Da Halo sends (plus 3/6). Nothing is changed. */
     private fun crpProbeSteps() = listOf(
         Step("3/3 firmware version") { crpInfo(CrpProtocol.queryFirmware()) { CrpProtocol.decodeFirmware(it) } },
+        Step("3/4 firmware hash") { crpInfo(CrpProtocol.queryFwHash()) { String(it, Charsets.US_ASCII) } },
         Step("3/6 battery") { crpInfo(CrpProtocol.queryBattery()) },
-        Step("2/37 SpO2 support") { crpInfo(CrpProtocol.querySupportSpO2()) },
-        Step("2/6 all-day HR interval") { crpInfo(CrpProtocol.queryTimingHrState()) { p -> if (p.isNotEmpty() && p[0].toInt() == 0) "off" else "${p.firstOrNull()?.toInt()?.and(0xFF)} min" } },
-        Step("2/15 HR timeline today, frame 0") { crpInfo(CrpProtocol.queryTimingHr(0, 0)) },
-        Step("2/14 sleep day 0") { crpInfo(CrpProtocol.querySleep(0)) },
+        Step("2/6 all-day HR interval") { crpInfo(CrpProtocol.queryTimingHrState()) { p -> "raw ${p.firstOrNull()?.toInt()?.and(0xFF)} (Da Halo saw 01)" } },
+        Step("2/15 HR timeline today, page 1") {
+            crpInfo(CrpProtocol.queryTimingHr(0, 1)) { p -> p.drop(2).map { it.toInt() and 0xFF }.filter { it != 0 }.joinToString(" ", "nonzero bpm: ") }
+        },
+        Step("9/1 03 alarm list") { crpInfo(CrpProtocol.queryAlarms()) { p -> "${p.getOrNull(1)?.toInt() ?: "?"} alarm(s)" } },
+        Step("7/4 sleep list") { crpInfo(CrpProtocol.querySleep7(CrpCmd.SLEEP_LIST)) },
     )
 
     private suspend fun crpInfo(cmd: Command, decode: ((ByteArray) -> String)? = null): String {
@@ -553,5 +622,6 @@ class ProbeViewModel(app: Application) : AndroidViewModel(app) {
         const val SLEEP_TIMEOUT_MS = 30_000L
         const val FETCH_TIMEOUT_MS = 10_000L
         const val DEFAULT_MAC = "D9:D3:A7:41:71:55"
+        private const val PREF_BIND_KEY = "crp_bind_key"
     }
 }

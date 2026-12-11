@@ -24,6 +24,15 @@ import java.util.UUID
  * 9th length bit in bit 0 of byte 2. Replies use the same header and come back on the same
  * group/cmd.
  *
+ * LC116 (firmware MOY-XHL2-1.0.0), from a Da Halo HCI capture on 2026-12-11:
+ *   - Da Halo opens with a key handshake on 1/41 before anything else. Without it the band
+ *     answers group 3 (firmware, battery) but ignores HR, find and all history queries.
+ *   - Alarms are 9/1: op 03 = list, op 00 + 8-byte body = set. Same body layout as classic
+ *     Moyoung's 0xB9 alarm. The weekday mask had bit 7 set (Mon+Wed+Fri = 0xAA).
+ *   - HR 1/9 and find 9/2 are the same bytes as below. Find was sent on, then off 3.5 s later.
+ *   - Da Halo never sent 2/14 (ring sleep). Its sync polls 7/4, 7/7, 7/8 (all zeros: no night
+ *     recorded yet), so the LC116's sleep format is still unknown.
+ *
  * SAFETY: only the (group, cmd) pairs in [CrpCmd.ALLOWED] can be encoded. Group 3 also holds
  * factory reset (3/0), shutdown (3/1) and restart (3/14); those are named for the log only and
  * [CrpProtocol.encodeFrame] refuses them.
@@ -53,18 +62,38 @@ object CrpCmd {
     const val QUERY_BATTERY = 6            // 3/6   -> battery
     const val WEAR_STATE = 7               // 3/7   pushed by the band: [0 off wrist | >0 worn]
     const val FIND_DEVICE = 2              // 9/2   [1 | 0]
+    const val BIND_KEY = 41                // 1/41  [00] query -> [00, x]; [01, len, ascii key] -> [01, result]
+    const val ALARM = 1                    // 9/1   [03] list -> [03, n, n x 8]; [00, body(8)] set -> list
+    const val QUERY_FW_HASH = 4            // 3/4
+    const val GROUP_SLEEP7 = 7
+    const val SLEEP_LIST = 4               // 7/4   (Da Halo sync; 38 B of zeros with no night recorded)
+    const val SLEEP_7_7 = 7                // 7/7   (13 B)
+    const val SLEEP_7_8 = 8                // 7/8   (38 B)
 
-    /** The only (group, cmd) pairs this app will ever encode. */
+    const val ALARM_OP_SET = 0
+    const val ALARM_OP_LIST = 3
+
+    /**
+     * The only (group, cmd) pairs this app will ever encode. All of them were seen in the Da Halo
+     * capture of the LC116 except 3/6 battery (a read-only query from PulseLoop that the band
+     * answered) and 2/14 (ring sleep, kept for CRP rings; the LC116 ignores it).
+     */
     val ALLOWED: Set<Pair<Int, Int>> = setOf(
         GROUP_DEVICE to SET_TIME,
         GROUP_DEVICE to MEASURE_HR,
+        GROUP_DEVICE to BIND_KEY,
         GROUP_HISTORY to QUERY_TIMING_HR_STATE,
         GROUP_HISTORY to QUERY_SLEEP,
         GROUP_HISTORY to QUERY_TIMING_HR,
         GROUP_HISTORY to QUERY_SUPPORT_SPO2,
         GROUP_SYSTEM to QUERY_FIRMWARE,
+        GROUP_SYSTEM to QUERY_FW_HASH,
         GROUP_SYSTEM to QUERY_BATTERY,
         GROUP_ACTION to FIND_DEVICE,
+        GROUP_ACTION to ALARM,
+        GROUP_SLEEP7 to SLEEP_LIST,
+        GROUP_SLEEP7 to SLEEP_7_7,
+        GROUP_SLEEP7 to SLEEP_7_8,
     )
 
     private val names = mapOf(
@@ -77,8 +106,8 @@ object CrpCmd {
         (2 to 45) to "Q_TIMING_STRESS_STATE", (2 to 47) to "Q_TIMING_STRESS", (2 to 48) to "Q_SLEEP_STATE",
         (3 to 0) to "FACTORY_RESET(!)", (3 to 1) to "SHUTDOWN(!)", (3 to 3) to "Q_FIRMWARE", (3 to 4) to "Q_FW_HASH",
         (3 to 6) to "Q_BATTERY", (3 to 7) to "WEAR_STATE", (3 to 14) to "RESTART(!)",
-        (7 to 0) to "GOMORE", (7 to 1) to "GOMORE", (7 to 13) to "GOMORE",
-        (9 to 2) to "FIND_DEVICE",
+        (1 to 41) to "BIND_KEY", (9 to 1) to "ALARM", (9 to 2) to "FIND_DEVICE",
+        (7 to 4) to "SLEEP_LIST?", (7 to 7) to "SLEEP_7_7?", (7 to 8) to "SLEEP_7_8?",
     )
 
     fun name(group: Int, cmd: Int): String = names[group to cmd] ?: "?"
@@ -152,6 +181,54 @@ object CrpProtocol {
     fun querySleep(day: Int): Command {
         require(day in 0..14) { "day must be 0..14" }
         return Command(CrpCmd.QUERY_SLEEP, byteArrayOf(day.toByte()), "SLEEP day $day", CrpCmd.GROUP_HISTORY)
+    }
+
+    // ---- LC116 / Da Halo capture ----
+
+    /** 1/41 [00]: ask the band's key state. Da Halo got [00 01]. */
+    fun queryBindState() = Command(CrpCmd.BIND_KEY, byteArrayOf(0), "BIND state?", CrpCmd.GROUP_DEVICE)
+
+    /** 1/41 [01, len, ascii]: present the key Da Halo uses. Da Halo got [01 00] with its current key. */
+    fun presentBindKey(key: String): Command {
+        require(key.matches(Regex("[0-9]{8}"))) { "key must be 8 digits, like in the Da Halo capture" }
+        val k = key.toByteArray(Charsets.US_ASCII)
+        return Command(CrpCmd.BIND_KEY, byteArrayOf(1, k.size.toByte()) + k, "BIND key", CrpCmd.GROUP_DEVICE)
+    }
+
+    fun queryFwHash() = Command(CrpCmd.QUERY_FW_HASH, ByteArray(0), "FW hash?", CrpCmd.GROUP_SYSTEM)
+    fun queryAlarms() = Command(CrpCmd.ALARM, byteArrayOf(CrpCmd.ALARM_OP_LIST.toByte()), "ALARMS?", CrpCmd.GROUP_ACTION)
+
+    /**
+     * 9/1 [00, slot, enabled, repeat, hour, minute, 0, 0, mask]. Only weekly alarms (at least one
+     * weekday) are allowed: that is the only kind captured. Da Halo used repeat=2 and set bit 7 of
+     * the mask, so this does the same.
+     */
+    fun setAlarm(alarm: BandAlarm): Command {
+        if (alarm.days.isEmpty()) throw ProtocolException("one-shot alarms not captured on CRP yet; pick at least one weekday")
+        require(alarm.slot in 0..15 && alarm.hour in 0..23 && alarm.minute in 0..59) { "alarm out of range" }
+        val body = byteArrayOf(
+            alarm.slot.toByte(), if (alarm.enabled) 1 else 0, 2, alarm.hour.toByte(), alarm.minute.toByte(), 0, 0,
+            (MoyoungProtocol.weekdayMask(alarm.days) or 0x80).toByte(),
+        )
+        return Command(CrpCmd.ALARM, byteArrayOf(CrpCmd.ALARM_OP_SET.toByte()) + body, "SET_ALARM ${alarm.describe()}", CrpCmd.GROUP_ACTION)
+    }
+
+    fun isAlarmList(f: Frame) =
+        f.group == CrpCmd.GROUP_ACTION && f.cmd == CrpCmd.ALARM && f.payload.isNotEmpty() && f.payload[0].toInt() == CrpCmd.ALARM_OP_LIST
+
+    /** [03, n, n x 8-byte body] -> alarms. */
+    fun decodeAlarmList(f: Frame): List<BandAlarm> {
+        if (!isAlarmList(f)) throw ProtocolException("not a 9/1 alarm list: ${f.payload.toHex()}")
+        val p = f.payload
+        if (p.size < 2) throw ProtocolException("alarm list too short")
+        val n = p[1].toInt() and 0xFF
+        if (p.size != 2 + 8 * n) throw ProtocolException("alarm list says $n alarm(s) but has ${p.size - 2} bytes")
+        return (0 until n).map { MoyoungProtocol.decodeAlarmBody(p.copyOfRange(2 + 8 * it, 10 + 8 * it)) }
+    }
+
+    fun querySleep7(cmd: Int): Command {
+        require(cmd in setOf(CrpCmd.SLEEP_LIST, CrpCmd.SLEEP_7_7, CrpCmd.SLEEP_7_8))
+        return Command(cmd, ByteArray(0), "SLEEP 7/$cmd", CrpCmd.GROUP_SLEEP7)
     }
 
     fun queryTimingHrState() = Command(CrpCmd.QUERY_TIMING_HR_STATE, ByteArray(0), "HR monitor interval?", CrpCmd.GROUP_HISTORY)

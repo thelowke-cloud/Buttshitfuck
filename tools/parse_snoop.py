@@ -74,6 +74,8 @@ CRP_NAMES = {
     (3, 0): "FACTORY_RESET(!)", (3, 1): "SHUTDOWN(!)", (3, 3): "Q_FIRMWARE", (3, 4): "Q_FW_HASH",
     (3, 6): "Q_BATTERY", (3, 7): "WEAR_STATE", (3, 14): "RESTART(!)",
     (9, 2): "FIND_DEVICE",
+    # From the Da Halo capture of the LC116, 2026-12-11:
+    (1, 41): "BIND_KEY", (9, 1): "ALARM", (7, 4): "SLEEP_LIST?", (7, 7): "SLEEP_7_7?", (7, 8): "SLEEP_7_8?",
 }
 
 OUT_UUIDS = (0xFEE2, 0xFDD2)
@@ -129,7 +131,9 @@ def read_records(data):
         if len(rec) < incl:
             break
         try:
-            when = datetime.datetime(1970, 1, 1) + datetime.timedelta(microseconds=ts - BTSNOOP_EPOCH_DELTA_US)
+            # btsnoop stamps are UTC; print them in the computer's local time zone.
+            utc = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc) + datetime.timedelta(microseconds=ts - BTSNOOP_EPOCH_DELTA_US)
+            when = utc.astimezone()
         except OverflowError:
             when = None
         received = bool(flags & 1)

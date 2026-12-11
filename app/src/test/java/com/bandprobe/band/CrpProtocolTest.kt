@@ -134,4 +134,52 @@ class CrpProtocolTest {
         log.rxFrame(hex("FD DA 10 07 01 09 4A"))
         assertTrue(log.entries.value.last().format(), log.entries.value.last().format().contains("CRP 1/9 MEASURE_HR"))
     }
+
+    // ---- frames from the Da Halo capture of the LC116, 2026-12-11 ----
+
+    @Test fun alarmSetMatchesDaHalo() {
+        // Da Halo: slot 0, 07:15, Mon+Wed+Fri, on  ->  9/1  00 00 01 02 07 0F 00 00 AA
+        val a = BandAlarm(0, true, 7, 15, setOf(java.time.DayOfWeek.MONDAY, java.time.DayOfWeek.WEDNESDAY, java.time.DayOfWeek.FRIDAY))
+        assertEquals("FD DA 10 0F 09 01 00 00 01 02 07 0F 00 00 AA", enc(CrpProtocol.setAlarm(a)))
+        assertEquals("FD DA 10 0F 09 01 00 00 01 02 07 10 00 00 AA", enc(CrpProtocol.setAlarm(a.copy(minute = 16))))
+    }
+
+    @Test fun oneShotAlarmIsRefusedOnCrp() {
+        assertThrows(ProtocolException::class.java) { CrpProtocol.setAlarm(BandAlarm(0, true, 7, 0, emptySet())) }
+    }
+
+    @Test fun alarmListFromCapture() {
+        assertEquals("FD DA 10 07 09 01 03", enc(CrpProtocol.queryAlarms()))
+        assertTrue(CrpProtocol.decodeAlarmList(CrpProtocol.decodeFrame(hex("FD DA 10 08 09 01 03 00"))).isEmpty())
+        val f = CrpProtocol.decodeFrame(hex("FD DA 10 10 09 01 03 01 00 01 02 07 10 00 00 AA"))
+        val list = CrpProtocol.decodeAlarmList(f)
+        assertEquals(1, list.size)
+        val a = list[0]
+        assertEquals(0, a.slot)
+        assertTrue(a.enabled)
+        assertEquals(7, a.hour)
+        assertEquals(16, a.minute)
+        assertEquals(setOf(java.time.DayOfWeek.MONDAY, java.time.DayOfWeek.WEDNESDAY, java.time.DayOfWeek.FRIDAY), a.days)
+        assertThrows(ProtocolException::class.java) { CrpProtocol.decodeAlarmList(CrpProtocol.decodeFrame(hex("FD DA 10 09 09 01 03 01 00"))) }
+    }
+
+    @Test fun bindFrames() {
+        assertEquals("FD DA 10 07 01 29 00", enc(CrpProtocol.queryBindState()))
+        // Dummy key; the real one stays in the phone's settings.
+        assertEquals("FD DA 10 10 01 29 01 08 31 32 33 34 35 36 37 38", enc(CrpProtocol.presentBindKey("12345678")))
+        assertThrows(IllegalArgumentException::class.java) { CrpProtocol.presentBindKey("1234") }
+        assertThrows(IllegalArgumentException::class.java) { CrpProtocol.presentBindKey("1234567a") }
+    }
+
+    @Test fun capturedSetTime() {
+        // Da Halo 17:54:35 local -> 1/1 5B C8 1B 6B 08
+        assertEquals("FD DA 10 0B 01 01 5B C8 1B 6B 08", enc(CrpProtocol.setTime(LocalDateTime.of(2026, 12, 11, 17, 54, 35))))
+    }
+
+    @Test fun capturedHeartRateAndSleepQueries() {
+        assertEquals(92, CrpProtocol.decodeHeartRate(CrpProtocol.decodeFrame(hex("FD DA 10 07 01 09 5C"))))
+        assertEquals("FD DA 10 06 07 04", enc(CrpProtocol.querySleep7(CrpCmd.SLEEP_LIST)))
+        assertEquals("FD DA 10 06 03 04", enc(CrpProtocol.queryFwHash()))
+        assertEquals("FD DA 10 07 09 02 00", enc(CrpProtocol.findDevice(false)))
+    }
 }

@@ -67,16 +67,23 @@ manager you use).
 
 ### Buttons on a CRP band (LC116)
 
+The LC116 ignores almost everything until it gets the **key handshake** Da Halo opens with
+(`1/41`, seen in a capture). Type the 8-digit key from your own capture into the "CRP key"
+field. It's stored on the phone only and sent automatically after each connect.
+
 | Button | What it sends | What you should see |
 |---|---|---|
+| **Run handshake** | `1/41 00`, then `1/41 01 08 <key>` | `01 00` = the answer Da Halo got before everything worked |
 | **Read battery** | GATT read of `0x2A19` | `NN%` |
 | **Read device info** | `0x180A` reads (the LC116 only has serial `2A25`, software `2A28`, manufacturer `2A29`) plus CRP `3/3` firmware query | strings, CRP firmware (e.g. `MOY-…`), MTU |
 | **Sync time** | `1/1` + LE "GMT+8" epoch + `08` | "sent …" |
-| **Vibrate** / **Buzz ×5** | `9/2 01` (find device) | the band buzzes |
+| **Vibrate** / **Hold 15 s** / **Buzz ×5** | `9/2 01`, wait (3.5 s like Da Halo, or 15 s), `9/2 00`. Stop still sends the off | the band buzzes |
 | **Live heart rate** | `1/9 01` start, `1/9 00` stop; result `1/9 <bpm>` (40–200 valid); band pushes `3/7 00` if not worn | bpm |
-| **Set / delete / read alarms** | **nothing**: no CRP alarm command is known yet | a red error asking for a Da Halo capture |
-| **Sync sleep** | `2/14 <day>` for day 0, 1, 2 (30 s each) | sessions as below. The band's "day" turns over at 20:00; a warning appears within 5 min of it |
-| **Run fetch replica** | read-only CRP queries: `3/3` firmware, `3/6` battery, `2/37` SpO2 support, `2/6` all-day HR interval, `2/15 00 00` HR timeline, `2/14 00` sleep | ✅/❌ per query with raw bytes, and why Gadgetbridge hangs |
+| **Set alarm** | `9/1 00 <slot, on, 02, h, m, 00, 00, mask\|0x80>` (as captured). Weekly only; the band answers with its alarm list | ✅ band confirms / ⚠️ differs |
+| **Read alarms** | `9/1 03` | decoded list |
+| **Delete slot** | nothing (not captured) | error: set the slot OFF instead |
+| **Sync sleep** | `7/4`, `7/7`, `7/8`, the queries Da Halo's sync uses | raw bytes; the format is unknown until a night is recorded |
+| **Run fetch replica** | read-only queries Da Halo uses: `3/3`, `3/4`, `3/6`, `2/6`, `2/15 00 01`, `9/1 03`, `7/4` | ✅/❌ per query with raw bytes |
 
 ### Buttons on a classic Moyoung band
 
@@ -143,9 +150,9 @@ plain Kotlin + `java.time` and are covered by unit tests.
 
 ## Safety
 
-Classic commands are only ones that appear in Gadgetbridge's Moyoung driver. CRP commands come
-from PulseLoopAndroid (vendor-app derived; not from Gadgetbridge, not yet from a Da Halo
-capture of the LC116). `CrpProtocol.encodeFrame` only encodes (group, cmd) pairs on an explicit
+Classic commands are only ones that appear in Gadgetbridge's Moyoung driver. CRP commands were
+first ported from PulseLoopAndroid; every one the app now sends to the LC116 was seen in a Da
+Halo capture (2026-12-11), except the read-only `3/6` battery query. `CrpProtocol.encodeFrame` only encodes (group, cmd) pairs on an explicit
 allowlist (`CrpCmd.ALLOWED`: set time, HR measure, find, firmware/battery queries, and
 read-only history queries). Factory reset `3/0`, shutdown `3/1`, restart `3/14`, Gomore
 group 7 and everything else are refused before anything is written, and the OTA
