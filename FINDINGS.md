@@ -73,11 +73,12 @@ Legend: ✅ works · ⚠️ partial · ❌ fails · ⬜ not tested yet
 | 6b | Read alarms | `9/1 03` | ✅ | Returned Da Halo's 07:16 Mon/Wed/Fri alarm | `RX … 09 01 03 01 00 01 02 07 10 00 00 AA` |
 | 6c | Alarm off | `9/1 00` with enabled 0 | ⬜ | Not captured; same command | |
 | 6d | Delete / one-shot | | ❌ | Not captured; refused by the app | |
-| 6e | Vibration strength | `9/0` | ⬜ | Band is on 3 now (set by Da Halo). Alarm felt "weird and soft" at level 2 | |
+| 6e | Vibration strength | `9/0` | ✅ | Read back 3. Alarm at 19:07 felt better at 3 than at 2 ("weird and soft"). Is anything above 3 possible? Da Halo never sent more than 3 | `RX FD DA 10 08 09 00 01 03` |
 | 7 | Sleep | `7/4`, `7/7`, `7/8` | ⬜ | Raw dump; format unknown until a recorded night | |
 | 8 | Read-only probe | `3/3`, `3/4`, `3/6`, `2/6`, `2/15 00 01`, `9/1 03`, `7/4` | ⬜ | | |
 | 9 | Steps push | notify `FDD1` | ✅ | Every ~1 s while walking: steps, metres, kcal as 3× LE uint24, like classic `FEE1` | `6E 03 00 4C 02 00 30 00 00` = 878 steps, 588 m, 48 kcal |
-| 10 | Alarm actually wakes me | | ⬜ | Strength/duration/repeats; can it be dismissed on the band? | |
+| 10 | Alarm actually wakes me | | ⚠️ | 18:42 and 19:07 alarms rang. Dismissing on the band: unknown | |
+| 11 | Phone-driven wake-up | `9/2` loop until FDD1 steps +N or `3/7 00` | ⬜ | "Wake-up test" card: prototype for Budík | |
 
 ### Before the capture (2026-12-11 17:37, no handshake)
 

@@ -92,6 +92,7 @@ fun ProbeScreen(vm: ProbeViewModel, permissionsOk: Boolean, requestPermissions: 
                     }
                 }
                 item { VibrationCard(vm) }
+                item { WakeCard(vm) }
                 item { HeartRateCard(vm) }
                 item { AlarmCard(vm) }
                 item { SimpleActionCard(vm, Action.READ_ALARMS) { Button(onClick = vm::readAlarms) { Text("Read alarms") } } }
@@ -246,6 +247,20 @@ private fun BindKeyField(vm: ProbeViewModel) {
         keyboardOptions = KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number),
         modifier = Modifier.fillMaxWidth(),
     )
+}
+
+@Composable
+private fun WakeCard(vm: ProbeViewModel) {
+    val family by vm.client.family.collectAsState()
+    if (family != com.bandprobe.band.BandFamily.CRP) return
+    SimpleActionCard(
+        vm, Action.WAKE,
+        hint = "Phone-driven alarm prototype: 5 s buzz, 2 s pause, repeated until the band counts enough steps (walk, or shake your wrist), you take it off, or 5 min.",
+    ) {
+        Button(onClick = { vm.wakeTest(20) }) { Text("Start (20 steps)") }
+        OutlinedButton(onClick = { vm.wakeTest(10) }) { Text("10 steps") }
+        TextButton(onClick = { vm.cancel(Action.WAKE) }) { Text("Stop") }
+    }
 }
 
 @Composable

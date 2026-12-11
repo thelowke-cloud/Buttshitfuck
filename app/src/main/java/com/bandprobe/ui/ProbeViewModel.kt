@@ -25,6 +25,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -43,6 +44,7 @@ enum class Action(val title: String) {
     TIME("Sync time (Europe/Prague)"),
     FIND("Vibrate / find band"),
     VIBRATION("Vibration strength (9/0, CRP)"),
+    WAKE("Wake-up test: buzz until you walk (CRP)"),
     HR("Live heart rate"),
     SET_ALARM("Set alarm"),
     READ_ALARMS("Read alarms"),
@@ -254,6 +256,61 @@ class ProbeViewModel(app: Application) : AndroidViewModel(app) {
         val back = readVibrationLevel()
         (if (back == level) "✅ band reports level $back" else "⚠️ asked for $level, band reports $back") +
             "\nTest it with Vibrate → Hold 15 s." + if (level == 1) "\n(level 1 wasn't in the capture)" else ""
+    }
+
+    // ---------------------------------------------------------------- phone-driven wake-up (CRP)
+
+    /**
+     * Prototype of a Budík alarm: the phone buzzes the band (9/2 on [onMs], off [offMs]) until
+     * the band's step counter (FDD1 push) has gone up by [stepGoal], the band reports it was
+     * taken off (3/7 00), Stop is pressed, or [maxMs] passes. Shaking the wrist also counts steps.
+     */
+    fun wakeTest(stepGoal: Int = 20, onMs: Long = 5_000, offMs: Long = 2_000, maxMs: Long = 5 * 60_000L) = run(Action.WAKE) {
+        if (!isCrp) throw BandException("Only for CRP bands")
+        val t0 = System.currentTimeMillis()
+        var baseline: Int? = runCatching {
+            MoyoungProtocol.decodeSteps(client.readCharacteristic(com.bandprobe.band.CrpUuids.SERVICE, com.bandprobe.band.CrpUuids.CHAR_STEPS)).steps
+        }.getOrNull()
+        var latest = baseline
+        var removed = false
+        var buzzes = 0
+        fun walked() = if (baseline == null || latest == null) 0 else latest!! - baseline!!
+        fun done() = walked() >= stepGoal || removed
+        coroutineScope {
+            val watchers = listOf(
+                launch(start = CoroutineStart.UNDISPATCHED) {
+                    client.stepsNotifications.collect { if (baseline == null) baseline = it.steps; latest = it.steps }
+                },
+                launch(start = CoroutineStart.UNDISPATCHED) {
+                    client.incoming.collect { inc -> if (CrpProtocol.decodeWearState(inc.frame) == false) removed = true }
+                },
+            )
+            suspend fun waitUnlessDone(ms: Long) {
+                val end = System.currentTimeMillis() + ms
+                while (!done() && System.currentTimeMillis() < end) delay(200)
+            }
+            try {
+                while (!done() && System.currentTimeMillis() - t0 < maxMs) {
+                    buzzes++
+                    set(Action.WAKE, null, "buzz #$buzzes — steps ${walked()}/$stepGoal. Walk or shake your wrist to stop it.", running = true)
+                    client.send(CrpProtocol.findDevice(true), null)
+                    try {
+                        waitUnlessDone(onMs)
+                    } finally {
+                        withContext(NonCancellable) { runCatching { client.send(CrpProtocol.findDevice(false), null) } }
+                    }
+                    waitUnlessDone(offMs)
+                }
+            } finally {
+                watchers.forEach { it.cancel() }
+            }
+        }
+        val secs = (System.currentTimeMillis() - t0) / 1000
+        when {
+            walked() >= stepGoal -> "✅ dismissed by ${walked()} steps after $secs s ($buzzes buzzes)"
+            removed -> "dismissed: band taken off (3/7 00) after $secs s"
+            else -> "⚠️ gave up after $secs s; steps counted: ${walked()}" + if (baseline == null) " (no steps push received)" else ""
+        }
     }
 
     private suspend fun buzz(holdMs: Long) {
