@@ -267,9 +267,12 @@ private fun WakeCard(vm: ProbeViewModel) {
 private fun VibrationCard(vm: ProbeViewModel) {
     val family by vm.client.family.collectAsState()
     if (family != com.bandprobe.band.BandFamily.CRP) return
-    SimpleActionCard(vm, Action.VIBRATION, hint = "Level used by alarms and find. Seen in Da Halo: 2 (default) and 3.") {
+    SimpleActionCard(vm, Action.VIBRATION, hint = "Level used by alarms and find. Seen in Da Halo: 2 (default) and 3. 4 and 5 are experimental (never sent by Da Halo). Each set buzzes 3 s so you can compare.") {
         OutlinedButton(onClick = vm::readVibration) { Text("Read") }
         for (l in com.bandprobe.band.CrpCmd.VIBRATION_LEVELS) Button(onClick = { vm.setVibration(l) }) { Text("Set $l") }
+        for (l in com.bandprobe.band.CrpCmd.VIBRATION_EXPERIMENTAL) {
+            OutlinedButton(onClick = { vm.setVibration(l, experimental = true) }) { Text("Try $l ⚠️") }
+        }
     }
 }
 

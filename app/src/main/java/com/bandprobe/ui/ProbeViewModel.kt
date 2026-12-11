@@ -243,19 +243,23 @@ class ProbeViewModel(app: Application) : AndroidViewModel(app) {
         "level ${readVibrationLevel()}  (Da Halo moved it from 2 to 3)"
     }
 
-    /** 9/0 [00, level] (no reply in the capture), then read it back. */
-    fun setVibration(level: Int) = run(Action.VIBRATION) {
+    /** 9/0 [00, level] (no reply in the capture), read it back, then a 3 s buzz to feel it. */
+    fun setVibration(level: Int, experimental: Boolean = false) = run(Action.VIBRATION) {
         if (!isCrp) throw BandException("Only for CRP bands")
         val c = try {
-            CrpProtocol.setVibration(level)
+            CrpProtocol.setVibration(level, experimental)
         } catch (e: ProtocolException) {
             throw BandException(e.message ?: "refused")
         }
         client.send(c, null)
         delay(300)
         val back = readVibrationLevel()
-        (if (back == level) "✅ band reports level $back" else "⚠️ asked for $level, band reports $back") +
-            "\nTest it with Vibrate → Hold 15 s." + if (level == 1) "\n(level 1 wasn't in the capture)" else ""
+        set(Action.VIBRATION, null, "band reports level $back; buzzing 3 s…", running = true)
+        buzz(3_000)
+        (if (back == level) "✅ band reports level $back" else "⚠️ asked for $level, band reports $back (clamped or ignored)") +
+            "\nBuzzed 3 s at this level. Compare with Set 3." +
+            (if (level == 1) "\n(level 1 wasn't in the capture)" else "") +
+            (if (experimental) "\n⚠️ experimental level, never sent by Da Halo. Press Set 3 to go back." else "")
     }
 
     // ---------------------------------------------------------------- phone-driven wake-up (CRP)

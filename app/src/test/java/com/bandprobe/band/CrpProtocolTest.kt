@@ -210,5 +210,9 @@ class CrpProtocolTest {
         assertEquals(3, CrpProtocol.decodeVibration(CrpProtocol.decodeFrame(hex("FD DA 10 08 09 00 01 03"))))
         assertThrows(ProtocolException::class.java) { CrpProtocol.setVibration(4) }
         assertThrows(ProtocolException::class.java) { CrpProtocol.setVibration(0) }
+        // Experimental levels only on explicit request, and never above 5.
+        assertEquals("FD DA 10 08 09 00 00 05", enc(CrpProtocol.setVibration(5, experimental = true)))
+        assertThrows(ProtocolException::class.java) { CrpProtocol.setVibration(6, experimental = true) }
+        assertThrows(ProtocolException::class.java) { CrpProtocol.setVibration(0, experimental = true) }
     }
 }

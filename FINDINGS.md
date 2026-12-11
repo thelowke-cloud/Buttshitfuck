@@ -74,6 +74,7 @@ Legend: ✅ works · ⚠️ partial · ❌ fails · ⬜ not tested yet
 | 6c | Alarm off | `9/1 00` with enabled 0 | ⬜ | Not captured; same command | |
 | 6d | Delete / one-shot | | ❌ | Not captured; refused by the app | |
 | 6e | Vibration strength | `9/0` | ✅ | Read back 3. Alarm at 19:07 felt better at 3 than at 2 ("weird and soft"). Is anything above 3 possible? Da Halo never sent more than 3 | `RX FD DA 10 08 09 00 01 03` |
+| 6f | Vibration above 3 | `9/0 00 04`, `9/0 00 05` | ⬜ | Experimental, at the user's request; never sent by Da Halo. Does the read-back say 4/5 or 3? Does it feel stronger? | |
 | 7 | Sleep | `7/4`, `7/7`, `7/8` | ⬜ | Raw dump; format unknown until a recorded night | |
 | 8 | Read-only probe | `3/3`, `3/4`, `3/6`, `2/6`, `2/15 00 01`, `9/1 03`, `7/4` | ⬜ | | |
 | 9 | Steps push | notify `FDD1` | ✅ | Every ~1 s while walking: steps, metres, kcal as 3× LE uint24, like classic `FEE1` | `6E 03 00 4C 02 00 30 00 00` = 878 steps, 588 m, 48 kcal |
