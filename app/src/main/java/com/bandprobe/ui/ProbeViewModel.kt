@@ -240,14 +240,14 @@ class ProbeViewModel(app: Application) : AndroidViewModel(app) {
 
     fun readVibration() = run(Action.VIBRATION) {
         if (!isCrp) throw BandException("Only for CRP bands")
-        "level ${readVibrationLevel()}  (Da Halo moved it from 2 to 3)"
+        "level ${readVibrationLevel()}  (range 1–3; 4 and 5 are ignored by the band)"
     }
 
     /** 9/0 [00, level] (no reply in the capture), read it back, then a 3 s buzz to feel it. */
-    fun setVibration(level: Int, experimental: Boolean = false) = run(Action.VIBRATION) {
+    fun setVibration(level: Int) = run(Action.VIBRATION) {
         if (!isCrp) throw BandException("Only for CRP bands")
         val c = try {
-            CrpProtocol.setVibration(level, experimental)
+            CrpProtocol.setVibration(level)
         } catch (e: ProtocolException) {
             throw BandException(e.message ?: "refused")
         }
@@ -258,8 +258,7 @@ class ProbeViewModel(app: Application) : AndroidViewModel(app) {
         buzz(3_000)
         (if (back == level) "✅ band reports level $back" else "⚠️ asked for $level, band reports $back (clamped or ignored)") +
             "\nBuzzed 3 s at this level. Compare with Set 3." +
-            (if (level == 1) "\n(level 1 wasn't in the capture)" else "") +
-            (if (experimental) "\n⚠️ experimental level, never sent by Da Halo. Press Set 3 to go back." else "")
+            ""
     }
 
     // ---------------------------------------------------------------- phone-driven wake-up (CRP)
@@ -269,7 +268,21 @@ class ProbeViewModel(app: Application) : AndroidViewModel(app) {
      * the band's step counter (FDD1 push) has gone up by [stepGoal], the band reports it was
      * taken off (3/7 00), Stop is pressed, or [maxMs] passes. Shaking the wrist also counts steps.
      */
-    fun wakeTest(stepGoal: Int = 20, onMs: Long = 5_000, offMs: Long = 2_000, maxMs: Long = 5 * 60_000L) = run(Action.WAKE) {
+    /** One step of an escalating wake-up: vibration level, buzz, pause, and how many buzzes. */
+    private class WakeStage(val level: Int, val onMs: Long, val offMs: Long, val buzzes: Int)
+
+    /** Gentle → hard over about 2 minutes, then level 3 with long buzzes until dismissed. */
+    private val escalation = listOf(
+        WakeStage(1, 2_000, 10_000, 3),
+        WakeStage(2, 3_000, 6_000, 4),
+        WakeStage(3, 5_000, 2_000, Int.MAX_VALUE),
+    )
+
+    fun wakeEscalating(stepGoal: Int = 20) = wakeTest(stepGoal, escalate = true)
+
+    fun wakeTest(
+        stepGoal: Int = 20, onMs: Long = 5_000, offMs: Long = 2_000, maxMs: Long = 5 * 60_000L, escalate: Boolean = false,
+    ) = run(Action.WAKE) {
         if (!isCrp) throw BandException("Only for CRP bands")
         val t0 = System.currentTimeMillis()
         suspend fun readSteps(): Int? = runCatching {
@@ -312,19 +325,35 @@ class ProbeViewModel(app: Application) : AndroidViewModel(app) {
                 while (!done() && System.currentTimeMillis() < end) delay(200)
             }
             try {
+                var level = -1
                 while (!done() && System.currentTimeMillis() - t0 < maxMs) {
                     buzzes++
-                    set(Action.WAKE, null, "buzz #$buzzes — steps ${walked()}/$stepGoal. Walk or shake your wrist to stop it.", running = true)
+                    var on = onMs
+                    var off = offMs
+                    if (escalate) {
+                        var n = buzzes
+                        val st = escalation.first { s -> (n <= s.buzzes).also { if (!it) n -= s.buzzes } }
+                        if (st.level != level) {
+                            client.send(CrpProtocol.setVibration(st.level), null)
+                            level = st.level
+                        }
+                        on = st.onMs
+                        off = st.offMs
+                    }
+                    val lvl = if (escalate) " level $level," else ""
+                    set(Action.WAKE, null, "buzz #$buzzes,$lvl ${on / 1000} s on / ${off / 1000} s off — steps ${walked()}/$stepGoal. Walk or shake your wrist to stop it.", running = true)
                     client.send(CrpProtocol.findDevice(true), null)
                     try {
-                        waitUnlessDone(onMs)
+                        waitUnlessDone(on)
                     } finally {
                         withContext(NonCancellable) { runCatching { client.send(CrpProtocol.findDevice(false), null) } }
                     }
-                    waitUnlessDone(offMs)
+                    waitUnlessDone(off)
                 }
             } finally {
                 watchers.forEach { it.cancel() }
+                // Leave the band on 3 (the level you chose) so its own alarm stays strong.
+                if (escalate) withContext(NonCancellable) { runCatching { client.send(CrpProtocol.setVibration(3), null) } }
             }
         }
         val secs = (System.currentTimeMillis() - t0) / 1000

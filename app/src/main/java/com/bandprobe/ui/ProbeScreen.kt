@@ -255,9 +255,10 @@ private fun WakeCard(vm: ProbeViewModel) {
     if (family != com.bandprobe.band.BandFamily.CRP) return
     SimpleActionCard(
         vm, Action.WAKE,
-        hint = "Phone-driven alarm prototype: buzz, pause, repeat until the band counts 20 steps, you take the band off, Stop, or 5 min. The step counter is also read every 2 s and shown in the result.",
+        hint = "Phone-driven alarm prototype until 20 steps, band taken off, Stop, or 5 min. Escalating: level 1 2 s/10 s ×3 → level 2 3 s/6 s ×4 → level 3 5 s/2 s (about 1 min to full power); leaves the band on level 3.",
     ) {
-        Button(onClick = { vm.wakeTest(20) }) { Text("Start (20 steps)") }
+        Button(onClick = { vm.wakeEscalating(20) }) { Text("Escalating (20 steps)") }
+        OutlinedButton(onClick = { vm.wakeTest(20) }) { Text("Full power (20 steps)") }
         OutlinedButton(onClick = { vm.wakeTest(20, onMs = 3_000, offMs = 12_000) }) { Text("3 s buzz / 12 s pause") }
         TextButton(onClick = { vm.cancel(Action.WAKE) }) { Text("Stop") }
     }
@@ -267,12 +268,10 @@ private fun WakeCard(vm: ProbeViewModel) {
 private fun VibrationCard(vm: ProbeViewModel) {
     val family by vm.client.family.collectAsState()
     if (family != com.bandprobe.band.BandFamily.CRP) return
-    SimpleActionCard(vm, Action.VIBRATION, hint = "Level used by alarms and find. Seen in Da Halo: 2 (default) and 3. 4 and 5 are experimental (never sent by Da Halo). Each set buzzes 3 s so you can compare.") {
+    SimpleActionCard(vm, Action.VIBRATION, hint = "Level used by alarms and find: 1–3, 3 is the maximum (4 and 5 are ignored by the band). Each set buzzes 3 s so you can compare.") {
         OutlinedButton(onClick = vm::readVibration) { Text("Read") }
         for (l in com.bandprobe.band.CrpCmd.VIBRATION_LEVELS) Button(onClick = { vm.setVibration(l) }) { Text("Set $l") }
-        for (l in com.bandprobe.band.CrpCmd.VIBRATION_EXPERIMENTAL) {
-            OutlinedButton(onClick = { vm.setVibration(l, experimental = true) }) { Text("Try $l ⚠️") }
-        }
+
     }
 }
 

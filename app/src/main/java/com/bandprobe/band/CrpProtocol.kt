@@ -75,10 +75,11 @@ object CrpCmd {
     const val VIBRATION = 0                // 9/0   [01] query -> [01, level]; [00, level] set
     const val VIB_OP_SET = 0
     const val VIB_OP_QUERY = 1
-    /** Levels seen in the capture: 2 (before) and 3 (Da Halo's choice). 1 = same command, unverified. */
+    /**
+     * 2 and 3 seen from Da Halo; 1 accepted and read back (2026-12-11 19:25). 4 and 5 were tried
+     * at the user's request: the band ignored them and kept 3, so 3 is the maximum.
+     */
     val VIBRATION_LEVELS = 1..3
-    /** Never seen from Da Halo. Tried at the user's explicit request (2026-12-11) to see if the band goes past 3. */
-    val VIBRATION_EXPERIMENTAL = 4..5
 
     const val ALARM_OP_SET = 0
     const val ALARM_OP_LIST = 3
@@ -239,9 +240,8 @@ object CrpProtocol {
 
     fun queryVibration() = Command(CrpCmd.VIBRATION, byteArrayOf(CrpCmd.VIB_OP_QUERY.toByte()), "VIBRATION?", CrpCmd.GROUP_ACTION)
 
-    fun setVibration(level: Int, experimental: Boolean = false): Command {
-        val ok = level in CrpCmd.VIBRATION_LEVELS || (experimental && level in CrpCmd.VIBRATION_EXPERIMENTAL)
-        if (!ok) throw ProtocolException("vibration level $level not allowed (normal ${CrpCmd.VIBRATION_LEVELS}, experimental ${CrpCmd.VIBRATION_EXPERIMENTAL})")
+    fun setVibration(level: Int): Command {
+        if (level !in CrpCmd.VIBRATION_LEVELS) throw ProtocolException("vibration level must be in ${CrpCmd.VIBRATION_LEVELS}")
         return Command(CrpCmd.VIBRATION, byteArrayOf(CrpCmd.VIB_OP_SET.toByte(), level.toByte()), "VIBRATION = $level", CrpCmd.GROUP_ACTION)
     }
 
