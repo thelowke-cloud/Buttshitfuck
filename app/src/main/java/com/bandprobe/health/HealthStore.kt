@@ -14,6 +14,18 @@ enum class Metric(val title: String, val unit: String, val emoji: String) {
 
 data class Measurement(val metric: Metric, val at: Instant, val value: Int)
 
+/**
+ * Day logs the band keeps that Da Halo reads; their meaning is still being worked out, so they
+ * are stored raw. [slots] values per day. [mergeNonZero]: a 0 in new data keeps the stored value
+ * (the log only grows during the day); otherwise the newest reading replaces the old one.
+ */
+enum class DayLog(val dir: String, val slots: Int, val mergeNonZero: Boolean, val title: String) {
+    HRV("hrv", 576, true, "HRV? (2/16, 2.5-min slots)"),
+    MINUTES("minutes", 1440, true, "Per-minute log (2/19)"),
+    HALF_HOURS("halfhours", 48, false, "Half-hour log (2/18)"),
+    SUMMARY("summary", 16, false, "Day summary (2/13, raw bytes)"),
+}
+
 data class DaySteps(val date: LocalDate, val steps: Int, val meters: Int, val kcal: Int)
 
 /**
@@ -24,6 +36,8 @@ data class DaySteps(val date: LocalDate, val steps: Int, val meters: Int, val kc
  *  - measurements.csv   metric,epochMillis,value
  *  - steps.csv          date,steps,meters,kcal   (last value of each day wins)
  *  - hr/<date>.csv      288 comma-separated bpm (5-minute slots of the band's own HR log, 0 = none)
+ *  - <DayLog.dir>/<date>.csv   raw day logs, see [DayLog]
+ *  - sleep_raw.txt      time cmd hex, for every non-empty 7/x sleep reply (format unknown yet)
  */
 class HealthStore(private val dir: File) {
 
@@ -80,6 +94,57 @@ class HealthStore(private val dir: File) {
         return decodeHrDay(f.readText())
     }
 
+    @Synchronized
+    fun saveLog(kind: DayLog, date: LocalDate, values: IntArray) {
+        require(values.size == kind.slots)
+        val old = if (kind.mergeNonZero) log(kind, date) else null
+        val merged = IntArray(kind.slots) { i -> if (values[i] != 0 || old == null) values[i] else old[i] }
+        val d = File(dir, kind.dir).apply { mkdirs() }
+        File(d, "$date.csv").writeText(merged.joinToString(","))
+    }
+
+    @Synchronized
+    fun log(kind: DayLog, date: LocalDate): IntArray? {
+        val f = File(File(dir, kind.dir), "$date.csv")
+        if (!f.exists()) return null
+        val p = f.readText().trim().split(',')
+        if (p.size != kind.slots) return null
+        return IntArray(kind.slots) { p[it].trim().toIntOrNull() ?: 0 }
+    }
+
+    /**
+     * True once a past day's file was written after that day ended: the band won't add to it,
+     * so the sync can skip it. [kind] null = the HR log.
+     */
+    @Synchronized
+    fun isComplete(kind: DayLog?, date: LocalDate, zone: ZoneId): Boolean {
+        val f = if (kind == null) File(hrDir, "$date.csv") else File(File(dir, kind.dir), "$date.csv")
+        if (!f.exists()) return false
+        return Instant.ofEpochMilli(f.lastModified()).atZone(zone).toLocalDate().isAfter(date)
+    }
+
+    /** Keeps every non-empty sleep reply until the format is decoded. Skips exact repeats. */
+    @Synchronized
+    fun addSleepRaw(at: Instant, label: String, hex: String) {
+        val f = File(dir, "sleep_raw.txt")
+        if (f.exists() && f.readLines().lastOrNull { it.contains(" $label ") }?.endsWith(hex) == true) return
+        dir.mkdirs()
+        f.appendText("${at} $label $hex\n")
+    }
+
+    @Synchronized
+    fun sleepRaw(): List<String> = File(dir, "sleep_raw.txt").let { if (it.exists()) it.readLines() else emptyList() }
+
+    /** One day's raw logs as text, for sharing while the formats are worked out. */
+    @Synchronized
+    fun rawDayText(date: LocalDate): String = buildString {
+        appendLine("# Band Probe raw logs for $date")
+        hrDay(date)?.let { appendLine("hr(2/15, 288 x 5 min): ${it.joinToString(",")}") }
+        DayLog.entries.forEach { k -> log(k, date)?.let { appendLine("${k.dir}(${k.title}): ${it.joinToString(",")}") } }
+        val sleep = sleepRaw()
+        if (sleep.isNotEmpty()) { appendLine("sleep raw:"); sleep.takeLast(30).forEach { appendLine(it) } }
+    }
+
     /** All files as one CSV-ish text, for sharing a backup. */
     @Synchronized
     fun exportText(): String = buildString {
@@ -92,6 +157,14 @@ class HealthStore(private val dir: File) {
             appendLine("# hr ${it.nameWithoutExtension} (288 five-minute slots)")
             appendLine(it.readText())
         }
+        DayLog.entries.forEach { k ->
+            File(dir, k.dir).listFiles()?.sortedBy { it.name }?.forEach {
+                appendLine("# ${k.dir} ${it.nameWithoutExtension} (${k.title})")
+                appendLine(it.readText())
+            }
+        }
+        val sleep = sleepRaw()
+        if (sleep.isNotEmpty()) { appendLine("# sleep raw"); sleep.forEach { appendLine(it) } }
     }
 
     companion object {

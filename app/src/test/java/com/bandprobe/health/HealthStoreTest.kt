@@ -63,4 +63,38 @@ class HealthStoreTest {
         assertEquals(HrStats(60, 70, 80, 3, 70, 100), HrStats.of(d))
         assertArrayEquals(d, HealthStore.decodeHrDay(d.joinToString(",")))
     }
+
+    @Test fun rawLogsMergeOrReplace() {
+        val s = HealthStore(tmp.root)
+        s.saveLog(DayLog.MINUTES, day, IntArray(1440).also { it[900] = 0x94 })
+        s.saveLog(DayLog.MINUTES, day, IntArray(1440).also { it[901] = 0x90 })
+        val m = s.log(DayLog.MINUTES, day)!!
+        assertEquals(0x94, m[900]) // kept: the log only grows during the day
+        assertEquals(0x90, m[901])
+        s.saveLog(DayLog.HALF_HOURS, day, IntArray(48).also { it[33] = 781 })
+        s.saveLog(DayLog.HALF_HOURS, day, IntArray(48).also { it[34] = 682 })
+        assertEquals(0, s.log(DayLog.HALF_HOURS, day)!![33]) // replaced: newest reading wins
+        assertNull(s.log(DayLog.HRV, day))
+    }
+
+    @Test fun pastDayIsCompleteOnlyIfWrittenAfterIt() {
+        val s = HealthStore(tmp.root)
+        val zone = java.time.ZoneId.of("Europe/Prague")
+        s.saveLog(DayLog.HRV, day, IntArray(576).also { it[384] = 45 })
+        val f = java.io.File(tmp.root, "hrv/$day.csv")
+        f.setLastModified(day.atTime(20, 0).atZone(zone).toInstant().toEpochMilli())
+        assertEquals(false, s.isComplete(DayLog.HRV, day, zone))
+        f.setLastModified(day.plusDays(1).atTime(7, 0).atZone(zone).toInstant().toEpochMilli())
+        assertEquals(true, s.isComplete(DayLog.HRV, day, zone))
+        assertEquals(false, s.isComplete(DayLog.MINUTES, day, zone))
+    }
+
+    @Test fun sleepRawSkipsRepeats() {
+        val s = HealthStore(tmp.root)
+        s.addSleepRaw(Instant.ofEpochMilli(1_000), "7/4", "01 02")
+        s.addSleepRaw(Instant.ofEpochMilli(2_000), "7/4", "01 02")
+        s.addSleepRaw(Instant.ofEpochMilli(3_000), "7/7", "01 02")
+        s.addSleepRaw(Instant.ofEpochMilli(4_000), "7/4", "01 03")
+        assertEquals(3, s.sleepRaw().size)
+    }
 }

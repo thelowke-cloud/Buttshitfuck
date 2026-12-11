@@ -76,6 +76,7 @@ fun TodayScreen(
         item { StepsCard(vm) }
         item { HeartCard(vm, goTo) }
         item { BandCard(vm, goTo) }
+        item { RawLogsCard(vm) }
         item { SettingsCard(vm, notificationsOk, requestNotifications) }
         item {
             Text(

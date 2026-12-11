@@ -62,6 +62,12 @@ object CrpCmd {
     const val QUERY_SLEEP = 14             // 2/14  [day] -> [day, (stage, h, m)*]
     const val QUERY_TIMING_HR = 15         // 2/15  [day, frameIndex] -> [day, frame, 144 x bpm]
     const val QUERY_SUPPORT_SPO2 = 37      // 2/37  -> 0 none, 1 sleep, 2 timing
+    // Read-only history queries Da Halo's sync sends (captures 2026-12-11). Meanings are guesses.
+    const val QUERY_DAY_SUMMARY = 13       // 2/13  [day 0..6] -> [day, 16 B]; first u32 LE grows like steps
+    const val QUERY_TIMING_HRV = 16        // 2/16  [day, page 0..3] -> [day, page, 144 x value]; 2.5-min slots, values every 30 min (HRV?)
+    const val QUERY_HALF_HOURS = 18        // 2/18  [day 0..6] -> [day, 48 x u16 LE]; one per half hour, not steps
+    const val QUERY_MINUTES = 19           // 2/19  [day, page 0..7] -> [day, page, 180 x byte]; one per minute (activity?)
+    const val QUERY_FEATURES = 29          // 2/29  -> 20 B list 01 02 03 … (feature list?)
     const val QUERY_FIRMWARE = 3           // 3/3   -> UTF-8 string
     const val QUERY_BATTERY = 6            // 3/6   -> battery
     const val WEAR_STATE = 7               // 3/7   pushed by the band: [0 off wrist | >0 worn]
@@ -101,6 +107,11 @@ object CrpCmd {
         GROUP_HISTORY to QUERY_SLEEP,
         GROUP_HISTORY to QUERY_TIMING_HR,
         GROUP_HISTORY to QUERY_SUPPORT_SPO2,
+        GROUP_HISTORY to QUERY_DAY_SUMMARY,
+        GROUP_HISTORY to QUERY_TIMING_HRV,
+        GROUP_HISTORY to QUERY_HALF_HOURS,
+        GROUP_HISTORY to QUERY_MINUTES,
+        GROUP_HISTORY to QUERY_FEATURES,
         GROUP_SYSTEM to QUERY_FIRMWARE,
         GROUP_SYSTEM to QUERY_FW_HASH,
         GROUP_SYSTEM to QUERY_BATTERY,
@@ -123,6 +134,7 @@ object CrpCmd {
         (3 to 0) to "FACTORY_RESET(!)", (3 to 1) to "SHUTDOWN(!)", (3 to 3) to "Q_FIRMWARE", (3 to 4) to "Q_FW_HASH",
         (3 to 6) to "Q_BATTERY", (3 to 7) to "WEAR_STATE", (3 to 14) to "RESTART(!)",
         (1 to 41) to "BIND_KEY", (9 to 0) to "VIBRATION", (9 to 1) to "ALARM", (9 to 2) to "FIND_DEVICE",
+        (2 to 13) to "Q_DAY_SUMMARY?", (2 to 18) to "Q_HALF_HOURS?", (2 to 19) to "Q_MINUTES?", (2 to 29) to "Q_FEATURES?",
         (7 to 4) to "SLEEP_LIST?", (7 to 7) to "SLEEP_7_7?", (7 to 8) to "SLEEP_7_8?",
     )
 
@@ -274,15 +286,19 @@ object CrpProtocol {
         CrpCmd.QUERY_TIMING_HR, byteArrayOf(day.toByte(), frameIndex.toByte()), "HR timeline day $day frame $frameIndex", CrpCmd.GROUP_HISTORY,
     )
 
+    private val DAY_INDEXED = setOf(
+        CrpCmd.QUERY_SLEEP, CrpCmd.QUERY_TIMING_HR, CrpCmd.QUERY_DAY_SUMMARY, CrpCmd.QUERY_TIMING_HRV, CrpCmd.QUERY_HALF_HOURS, CrpCmd.QUERY_MINUTES,
+    )
+    private val PAGED = setOf(CrpCmd.QUERY_TIMING_HR, CrpCmd.QUERY_TIMING_HRV, CrpCmd.QUERY_MINUTES)
+
     /** Reply matcher: same group/cmd; for day-indexed queries the first payload byte echoes the day. */
     fun matches(reply: Frame, request: Command): Boolean {
         if (reply.group != request.group || reply.cmd != request.cmd) return false
-        val dayIndexed = request.group == CrpCmd.GROUP_HISTORY &&
-            (request.cmd == CrpCmd.QUERY_SLEEP || request.cmd == CrpCmd.QUERY_TIMING_HR)
+        val dayIndexed = request.group == CrpCmd.GROUP_HISTORY && request.cmd in DAY_INDEXED
         if (!dayIndexed) return true
         if (reply.payload.isEmpty() || reply.payload[0] != request.payload[0]) return false
-        // 2/15 also echoes the page: pages 0 and 1 of the same day must not be mixed up.
-        return request.cmd != CrpCmd.QUERY_TIMING_HR || (reply.payload.size > 1 && reply.payload[1] == request.payload[1])
+        // Paged logs also echo the page: pages of the same day must not be mixed up.
+        return request.cmd !in PAGED || (reply.payload.size > 1 && reply.payload[1] == request.payload[1])
     }
 
     // ------------------------------------------------------------------ decoders
@@ -321,6 +337,60 @@ object CrpProtocol {
         if (p.size != 2 && p.size != 2 + 144) throw ProtocolException("2/15 reply has ${p.size} bytes, expected 2 or 146")
         val bpm = IntArray(144) { i -> (p.getOrNull(2 + i)?.toInt()?.and(0xFF) ?: 0).let { if (it in 30..220) it else 0 } }
         return HrTimelinePage(p[0].toInt() and 0xFF, p[1].toInt() and 0xFF, bpm)
+    }
+
+    // ---- history logs Da Halo reads; formats from the 18:49 capture, meanings unconfirmed ----
+
+    /** 2/13 [day]: one 16-byte record per day. Da Halo asks days 0..6. */
+    fun queryDaySummary(day: Int): Command {
+        require(day in 0..6) { "day must be 0..6 (as captured)" }
+        return Command(CrpCmd.QUERY_DAY_SUMMARY, byteArrayOf(day.toByte()), "day summary day $day", CrpCmd.GROUP_HISTORY)
+    }
+
+    /** 2/16 [day, page]: 4 pages x 144 slots of 2.5 min. Da Halo asks days 0..6, pages 0..3. */
+    fun queryHrvLog(day: Int, page: Int): Command {
+        require(day in 0..6 && page in 0..3) { "day 0..6, page 0..3 (as captured)" }
+        return Command(CrpCmd.QUERY_TIMING_HRV, byteArrayOf(day.toByte(), page.toByte()), "HRV log day $day page $page", CrpCmd.GROUP_HISTORY)
+    }
+
+    /** 2/18 [day]: 48 half-hour values. Da Halo asks days 0..6. */
+    fun queryHalfHourLog(day: Int): Command {
+        require(day in 0..6) { "day must be 0..6 (as captured)" }
+        return Command(CrpCmd.QUERY_HALF_HOURS, byteArrayOf(day.toByte()), "half-hour log day $day", CrpCmd.GROUP_HISTORY)
+    }
+
+    /** 2/19 [day, page]: 8 pages x 180 minutes. Da Halo asks days 0..6, pages 0..7. */
+    fun queryMinuteLog(day: Int, page: Int): Command {
+        require(day in 0..6 && page in 0..7) { "day 0..6, page 0..7 (as captured)" }
+        return Command(CrpCmd.QUERY_MINUTES, byteArrayOf(day.toByte(), page.toByte()), "minute log day $day page $page", CrpCmd.GROUP_HISTORY)
+    }
+
+    /** 2/29: no payload, answers a 20-byte list. */
+    fun queryFeatures() = Command(CrpCmd.QUERY_FEATURES, ByteArray(0), "features?", CrpCmd.GROUP_HISTORY)
+
+    /** A page of a day log: [body] is null when the band has no log for that day (header only). */
+    class LogPage(val day: Int, val page: Int, val body: ByteArray?)
+
+    /**
+     * Splits a day-log reply into header and body. [headerSize] is 1 for 2/13 and 2/18, 2 for the
+     * paged 2/16 and 2/19. [bodySize] is the length seen in the capture; anything else is refused.
+     */
+    fun decodeLogPage(f: Frame, cmd: Int, headerSize: Int, bodySize: Int): LogPage {
+        if (f.group != CrpCmd.GROUP_HISTORY || f.cmd != cmd) throw ProtocolException("not a 2/$cmd reply")
+        val p = f.payload
+        val day = p.getOrNull(0)?.toInt()?.and(0xFF) ?: throw ProtocolException("empty 2/$cmd reply")
+        val page = if (headerSize == 2) p.getOrNull(1)?.toInt()?.and(0xFF) ?: throw ProtocolException("2/$cmd reply without page") else 0
+        return when (p.size) {
+            headerSize -> LogPage(day, page, null)
+            headerSize + bodySize -> LogPage(day, page, p.copyOfRange(headerSize, p.size))
+            else -> throw ProtocolException("2/$cmd reply has ${p.size} bytes, expected $headerSize or ${headerSize + bodySize}")
+        }
+    }
+
+    /** 2/18 body: 48 x u16 little-endian. */
+    fun decodeHalfHours(body: ByteArray): IntArray {
+        if (body.size != 96) throw ProtocolException("half-hour log must be 96 bytes")
+        return IntArray(48) { i -> (body[2 * i].toInt() and 0xFF) or ((body[2 * i + 1].toInt() and 0xFF) shl 8) }
     }
 
     /** 3/7 push: false = band not on the wrist (spot measurements then return nothing). */

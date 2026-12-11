@@ -55,6 +55,17 @@ data class Today(
     val syncProblems: List<String> = emptyList(),
 )
 
+/** Raw band logs for one day, shown as "decoding in progress" until their meaning is confirmed. */
+data class RawLogs(
+    val date: LocalDate,
+    val hrv: IntArray? = null,
+    val minutes: IntArray? = null,
+    val halfHours: IntArray? = null,
+    val summary: IntArray? = null,
+    val sleep: List<String> = emptyList(),
+    val features: String? = null,
+)
+
 data class MeasureState(val metric: Metric, val startedAt: Long, val expectedMs: Long, val live: Int? = null, val note: String? = null)
 
 data class HealthSettings(
@@ -112,6 +123,25 @@ class HealthController(
 
     private val _settings = MutableStateFlow(loadSettings())
     val settings: StateFlow<HealthSettings> = _settings.asStateFlow()
+
+    private var features: String? = prefs.getString(PREF_FEATURES, null)
+    private val _raw = MutableStateFlow(loadRaw(LocalDate.now(zone)))
+    /** The raw logs of [RawLogs.date] (today unless [showRawDay] picked another day). */
+    val raw: StateFlow<RawLogs> = _raw.asStateFlow()
+
+    fun showRawDay(date: LocalDate) { _raw.value = loadRaw(date) }
+
+    private fun loadRaw(date: LocalDate) = RawLogs(
+        date = date,
+        hrv = store.log(DayLog.HRV, date),
+        minutes = store.log(DayLog.MINUTES, date),
+        halfHours = store.log(DayLog.HALF_HOURS, date),
+        summary = store.log(DayLog.SUMMARY, date),
+        sleep = store.sleepRaw(),
+        features = features,
+    )
+
+    fun rawDayText(date: LocalDate): String = store.rawDayText(date) + (features?.let { "features(2/29): $it\n" } ?: "")
 
     private val _alarmMessage = MutableStateFlow<String?>(null)
     val alarmMessage: StateFlow<String?> = _alarmMessage.asStateFlow()
@@ -195,9 +225,29 @@ class HealthController(
         }
         if (isCrp) {
             step("Steps") { onSteps(MoyoungProtocol.decodeSteps(client.readCharacteristic(CrpUuids.SERVICE, CrpUuids.CHAR_STEPS)), force = true) }
+            val today = LocalDate.now(zone)
             for (day in 0..(if (full) 6 else 0)) {
+                if (day > 0 && store.isComplete(null, today.minusDays(day.toLong()), zone)) continue
                 step(if (day == 0) "Heart-rate log" else "Heart-rate log, $day day(s) ago") { fetchHrDay(day) }
             }
+            // Logs Da Halo reads whose meaning is still being worked out: stored raw.
+            for (day in 0..(if (full) 6 else 0)) {
+                val date = today.minusDays(day.toLong())
+                val ago = if (day == 0) "" else ", $day day(s) ago"
+                for (kind in DayLog.entries) {
+                    if (day > 0 && store.isComplete(kind, date, zone)) continue
+                    step("${kind.title}$ago") { fetchLog(kind, day, date) }
+                }
+            }
+            step("Sleep") { fetchSleepRaw() }
+            if (full && features == null) step("Feature list") {
+                val q = CrpProtocol.queryFeatures()
+                client.send(q, ResponseSpec.crp(q, 5_000))?.let { f ->
+                    features = f.payload.toHex()
+                    prefs.edit().putString(PREF_FEATURES, features).apply()
+                }
+            }
+            _raw.value = loadRaw(_raw.value.date)
             if (full) {
                 step("Vibration level") {
                     val f = client.send(CrpProtocol.queryVibration(), ResponseSpec(3_000) { CrpProtocol.isVibrationReply(it) }, attempts = 2)
@@ -207,6 +257,46 @@ class HealthController(
             }
         }
         _today.update { it.copy(syncing = null, lastSync = Instant.now(), syncProblems = problems) }
+    }
+
+    /** One day of a raw log. Stops at the first header-only page: the band has no log that day. */
+    private suspend fun fetchLog(kind: DayLog, day: Int, date: LocalDate) {
+        val values = IntArray(kind.slots)
+        when (kind) {
+            DayLog.HRV, DayLog.MINUTES -> {
+                val pages = if (kind == DayLog.HRV) 4 else 8
+                val size = kind.slots / pages
+                val cmd = if (kind == DayLog.HRV) CrpCmd.QUERY_TIMING_HRV else CrpCmd.QUERY_MINUTES
+                for (page in 0 until pages) {
+                    val q = if (kind == DayLog.HRV) CrpProtocol.queryHrvLog(day, page) else CrpProtocol.queryMinuteLog(day, page)
+                    val f = client.send(q, ResponseSpec.crp(q, 6_000)) ?: throw BandException("no reply")
+                    val body = CrpProtocol.decodeLogPage(f, cmd, 2, size).body ?: return
+                    for (i in body.indices) values[page * size + i] = body[i].toInt() and 0xFF
+                }
+            }
+            DayLog.HALF_HOURS -> {
+                val q = CrpProtocol.queryHalfHourLog(day)
+                val f = client.send(q, ResponseSpec.crp(q, 6_000)) ?: throw BandException("no reply")
+                val body = CrpProtocol.decodeLogPage(f, CrpCmd.QUERY_HALF_HOURS, 1, 96).body ?: return
+                CrpProtocol.decodeHalfHours(body).copyInto(values)
+            }
+            DayLog.SUMMARY -> {
+                val q = CrpProtocol.queryDaySummary(day)
+                val f = client.send(q, ResponseSpec.crp(q, 6_000)) ?: throw BandException("no reply")
+                val body = CrpProtocol.decodeLogPage(f, CrpCmd.QUERY_DAY_SUMMARY, 1, 16).body ?: return
+                for (i in body.indices) values[i] = body[i].toInt() and 0xFF
+            }
+        }
+        if (values.any { it != 0 }) store.saveLog(kind, date, values)
+    }
+
+    /** 7/4, 7/7, 7/8 as Da Halo polls them; any reply that isn't all zeros is kept for decoding. */
+    private suspend fun fetchSleepRaw() {
+        for (c in listOf(CrpCmd.SLEEP_LIST, CrpCmd.SLEEP_7_7, CrpCmd.SLEEP_7_8)) {
+            val q = CrpProtocol.querySleep7(c)
+            val f = client.send(q, ResponseSpec.crp(q, 5_000)) ?: continue
+            if (f.payload.any { it.toInt() != 0 }) store.addSleepRaw(Instant.now(), "7/$c", f.payload.toHex())
+        }
     }
 
     private suspend fun fetchHrDay(day: Int) {
@@ -505,5 +595,6 @@ class HealthController(
         val TIME_ZONE: ZoneId = ZoneId.of("Europe/Prague")
         private const val PREF_GOAL_DAY = "h_goal_notified_day"
         private const val PREF_BATTERY_WARNED = "h_battery_warned"
+        private const val PREF_FEATURES = "h_features_2_29"
     }
 }

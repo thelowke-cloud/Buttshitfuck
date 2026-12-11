@@ -259,4 +259,47 @@ class CrpProtocolTest {
         assertEquals(111, page.bpm[34])
         assertEquals(119, page.bpm.max())
     }
+
+    @Test fun historyLogQueriesMatchDaHalo() {
+        assertEquals("FD DA 10 07 02 0D 03", enc(CrpProtocol.queryDaySummary(3)))
+        assertEquals("FD DA 10 08 02 10 00 02", enc(CrpProtocol.queryHrvLog(0, 2)))
+        assertEquals("FD DA 10 07 02 12 00", enc(CrpProtocol.queryHalfHourLog(0)))
+        assertEquals("FD DA 10 08 02 13 06 07", enc(CrpProtocol.queryMinuteLog(6, 7)))
+        assertEquals("FD DA 10 06 02 1D", enc(CrpProtocol.queryFeatures()))
+        // Only the ranges Da Halo used.
+        assertThrows(IllegalArgumentException::class.java) { CrpProtocol.queryMinuteLog(7, 0) }
+        assertThrows(IllegalArgumentException::class.java) { CrpProtocol.queryHrvLog(0, 4) }
+        assertThrows(IllegalArgumentException::class.java) { CrpProtocol.queryMinuteLog(0, 8) }
+    }
+
+    @Test fun halfHourLogFromCapture() {
+        // 18:49:42 RX 2/18 day 0: values from 14:30 to 18:30.
+        val body = ByteArray(58) + hex("07 00 09 00 22 00 AC 00 0D 03 AA 02 9E 04 CB 01 B7 00") + ByteArray(96 - 58 - 18)
+        val q = CrpProtocol.queryHalfHourLog(0)
+        val f = Frame(18, byteArrayOf(0) + body, 2)
+        assertTrue(CrpProtocol.matches(f, q))
+        val page = CrpProtocol.decodeLogPage(f, CrpCmd.QUERY_HALF_HOURS, 1, 96)
+        val v = CrpProtocol.decodeHalfHours(page.body!!)
+        assertEquals(7, v[29])     // 14:30
+        assertEquals(781, v[33])   // 16:30
+        assertEquals(1182, v[35])  // 17:30
+        assertEquals(183, v[37])   // 18:30
+        assertEquals(3509, v.sum())
+    }
+
+    @Test fun pagedLogsFromCapture() {
+        // 18:49:43 RX 2/16 day 0 page 2: values at slots 96, 108, 120, 132 = 16:00, 16:30, 17:00, 17:30.
+        val hrv = ByteArray(144).also { it[96] = 0x2D; it[108] = 0x2B; it[120] = 0x17; it[132] = 0x2E }
+        val f = Frame(16, byteArrayOf(0, 2) + hrv, 2)
+        assertTrue(CrpProtocol.matches(f, CrpProtocol.queryHrvLog(0, 2)))
+        assertFalse(CrpProtocol.matches(f, CrpProtocol.queryHrvLog(0, 3)))
+        val p = CrpProtocol.decodeLogPage(f, CrpCmd.QUERY_TIMING_HRV, 2, 144)
+        assertEquals(2, p.page)
+        assertEquals(45, p.body!![96].toInt())
+        // Days without a log: header only.
+        assertNull(CrpProtocol.decodeLogPage(Frame(19, byteArrayOf(1, 7), 2), CrpCmd.QUERY_MINUTES, 2, 180).body)
+        assertThrows(ProtocolException::class.java) {
+            CrpProtocol.decodeLogPage(Frame(19, byteArrayOf(0, 1, 2, 3), 2), CrpCmd.QUERY_MINUTES, 2, 180)
+        }
+    }
 }

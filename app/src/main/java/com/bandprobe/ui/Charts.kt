@@ -54,19 +54,27 @@ fun GoalRing(progress: Float, size: Dp, center: @Composable () -> Unit) {
     }
 }
 
+/** A day of the band's 5-minute HR log (288 slots, 0 = no value). */
+@Composable
+fun HrDayChart(bpm: IntArray, modifier: Modifier = Modifier, height: Dp = 140.dp) =
+    DayLineChart(bpm, "bpm", modifier, height, "No heart-rate log for this day yet.")
+
+/** "HH:MM" of slot [i] in a day split into [n] equal slots. */
+private fun slotTime(i: Int, n: Int): String { val m = i * 1440 / n; return "%02d:%02d".format(m / 60, m % 60) }
+
 /**
- * A day of the band's 5-minute HR log (288 slots, 0 = no value). Gaps stay gaps (the line
- * breaks). Tap or drag to read a slot. Hour labels every 6 h.
+ * One value per equal time slot over a day (0 = no value). Gaps stay gaps (the line breaks).
+ * Tap or drag to read a slot. Hour labels every 6 h.
  */
 @Composable
-fun HrDayChart(bpm: IntArray, modifier: Modifier = Modifier, height: Dp = 140.dp) {
+fun DayLineChart(bpm: IntArray, unit: String, modifier: Modifier = Modifier, height: Dp = 140.dp, emptyText: String = "No data for this day yet.") {
     val line = MaterialTheme.colorScheme.primary
     val grid = MaterialTheme.colorScheme.outlineVariant
     val cursorColor = MaterialTheme.colorScheme.onSurfaceVariant
     val values = bpm.filter { it > 0 }
     var selected by remember(bpm) { mutableStateOf<Int?>(null) }
     if (values.isEmpty()) {
-        Text("No heart-rate log for this day yet.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(emptyText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         return
     }
     val lo = ((values.min() - 5) / 10) * 10
@@ -74,8 +82,8 @@ fun HrDayChart(bpm: IntArray, modifier: Modifier = Modifier, height: Dp = 140.dp
     Column(modifier) {
         val sel = selected
         Text(
-            if (sel != null && bpm[sel] > 0) "%02d:%02d  ·  %d bpm".format(sel * 5 / 60, sel * 5 % 60, bpm[sel])
-            else if (sel != null) "%02d:%02d  ·  no value".format(sel * 5 / 60, sel * 5 % 60)
+            if (sel != null && bpm[sel] > 0) "${slotTime(sel, bpm.size)}  ·  ${bpm[sel]} $unit".trim()
+            else if (sel != null) "${slotTime(sel, bpm.size)}  ·  no value"
             else "Tap the chart to read a value",
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -219,5 +227,51 @@ fun Sparkline(values: List<Int>, modifier: Modifier = Modifier) {
         drawPath(path, line, style = Stroke(2.dp.toPx(), cap = StrokeCap.Round))
         val last = values.last()
         drawCircle(line, 3.dp.toPx(), Offset(size.width, size.height - (last - lo) / (hi - lo) * size.height))
+    }
+}
+
+/**
+ * A day as thin bars, one per slot (e.g. 1440 minutes or 48 half hours), scaled to the day's
+ * maximum. Tap or drag to read a slot.
+ */
+@Composable
+fun DayBarStrip(values: IntArray, modifier: Modifier = Modifier, height: Dp = 64.dp, format: (Int) -> String = { "$it" }) {
+    val bar = MaterialTheme.colorScheme.primary
+    val grid = MaterialTheme.colorScheme.outlineVariant
+    val cursor = MaterialTheme.colorScheme.onSurfaceVariant
+    var selected by remember(values) { mutableStateOf<Int?>(null) }
+    val top = (values.maxOrNull() ?: 0).coerceAtLeast(1)
+    Column(modifier) {
+        Text(
+            selected?.let { "${slotTime(it, values.size)}  ·  ${format(values[it])}" } ?: "Tap to read a value",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Canvas(
+            Modifier.fillMaxWidth().height(height)
+                .pointerInput(values) { detectTapGestures { o -> selected = (o.x / size.width * values.size).toInt().coerceIn(0, values.lastIndex) } }
+                .pointerInput(values) {
+                    detectDragGestures { c, _ -> selected = (c.position.x / size.width * values.size).toInt().coerceIn(0, values.lastIndex) }
+                },
+        ) {
+            val slot = size.width / values.size
+            for (q in 0..4) drawLine(grid, Offset(q / 4f * size.width, 0f), Offset(q / 4f * size.width, size.height), strokeWidth = 1f)
+            for (i in values.indices) {
+                val h = values[i].toFloat() / top * size.height
+                if (h <= 0f) continue
+                val w = if (slot > 4f) slot - 2.dp.toPx().coerceAtMost(slot / 3) else slot.coerceAtLeast(1f)
+                drawRect(bar, Offset(i * slot, size.height - h), Size(w, h))
+            }
+            drawLine(grid, Offset(0f, size.height), Offset(size.width, size.height), strokeWidth = 1f)
+            selected?.let { drawLine(cursor, Offset((it + 0.5f) * slot, 0f), Offset((it + 0.5f) * slot, size.height), strokeWidth = 1.dp.toPx()) }
+        }
+        Row(Modifier.fillMaxWidth()) {
+            listOf("00", "06", "12", "18", "24").forEachIndexed { i, l ->
+                Text(
+                    l, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f),
+                    textAlign = when (i) { 0 -> androidx.compose.ui.text.style.TextAlign.Start; 4 -> androidx.compose.ui.text.style.TextAlign.End; else -> androidx.compose.ui.text.style.TextAlign.Center },
+                )
+            }
+        }
     }
 }

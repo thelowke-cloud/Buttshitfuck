@@ -79,6 +79,11 @@ Legend: ✅ works · ⚠️ partial · ❌ fails · ⬜ not tested yet
 | 7b | SpO2 spot | `1/11 01` → `1/11 <percent>` | ✅ | 19:45: 97 % after 45 s (Da Halo: 43 s). No stop command captured; values outside 70–100 count as no reading | `RX FD DA 10 07 01 0B 61` |
 | 7c | Stress spot | `1/14 01` → `1/14 <score>` | ✅ | 19:47: 35 after 31 s (Da Halo: 31 s). 0 and > 100 count as no reading | `RX FD DA 10 07 01 0E 2D` |
 | 7d | HR log | `2/15 <day> <page>` | ✅ | 19:45 sync: page 1 slot 34 (14:50, band put on) to slot 91 (19:35, last full slot before 19:45), 55 values 65–119 bpm. Day 0 = today … 6 (Da Halo asks 0–6). 146-byte reply = `[day, page]` + 144 five-minute slots; days with no log answer just `[day, page]` (2 bytes, seen for days 1–6) | `RX 02 0F 03 00` |
+| 7e | HRV log? | `2/16 <day 0..6> <page 0..3>` | ⚠️ | 576 slots of 2.5 min per day, a value every 30 min: 18:49 capture had 45, 43, 23, 46, 56, 47 at 16:00–18:30. Named "timing HRV" in other CRP apps; Da Halo also sends `1/7 06` (every 6 × 5 min?). Synced and stored raw | `RX 02 10 00 02 … 2D …` |
+| 7f | Per-minute log | `2/19 <day 0..6> <page 0..7>` | ⚠️ | 8 pages × 180 = 1440 minutes. Starts at 14:56 (band put on), ends at capture time. Bytes mostly `0x80`–`0x94` (bit 7 set), a few without. Meaning unknown (activity? worn?). Stored raw | `RX 02 13 00 05 94 93 94 …` |
+| 7g | Half-hour log | `2/18 <day 0..6>` | ⚠️ | 48 × u16 LE. 14:30–18:30 filled, total 3509: not steps (~900 at that time). Stored raw | `RX 02 12 00 … 0D 03 AA 02 9E 04 …` |
+| 7h | Day summary | `2/13 <day 0..6>` | ⚠️ | 16 bytes. First u32 LE 388 → 418 → 922 across the capture, like steps. Stored raw | `RX 02 0D 00 9A 03 00 00 70 64 08 …` |
+| 7i | Feature list? | `2/29` | ⚠️ | 20 bytes `00 01 02 … 0E 0F 11 1F 0D 2D 80`. Stored once | |
 | 8 | Read-only probe | `3/3`, `3/4`, `3/6`, `2/6`, `2/15 00 01`, `9/1 03`, `7/4` | ⬜ | | |
 | 9 | Steps push | notify `FDD1` | ✅ | Every ~1 s while walking: steps, metres, kcal as 3× LE uint24, like classic `FEE1` | `6E 03 00 4C 02 00 30 00 00` = 878 steps, 588 m, 48 kcal |
 | 10 | Alarm actually wakes me | | ⚠️ | 18:42 and 19:07 alarms rang. Stops by itself after a few buzzes; no dismiss on the band. Too easy to sleep through on its own | |
