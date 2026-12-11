@@ -13,8 +13,15 @@ need. Best capture, in this order, noting the clock time of each step:
 3. turn it **off**, save
 4. delete it (if Da Halo can)
 
-Different minutes and days make each field easy to spot in the bytes. Also useful while you're
-at it: a sleep sync, and "find band".
+Different minutes and days make each field easy to spot in the bytes.
+
+**Also needed (2026-12-11 test):** the LC116 ignores the ring history commands (`2/14` sleep,
+`2/6`, `2/15`, `2/37`) and gave no heart-rate value for `1/9`. So, in the same capture or a
+second one, with the band **on the wrist and off the charger**:
+
+5. pull down to sync in Da Halo (sleep/steps history)
+6. start a heart-rate measurement in Da Halo and wait for the value
+7. "find band", if Da Halo has it
 
 ## 1. Enable the snoop log
 
