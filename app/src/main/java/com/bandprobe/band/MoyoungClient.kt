@@ -617,7 +617,12 @@ class MoyoungClient(
                 log.gatt("notify FEE1 steps", value)
                 runCatching { MoyoungProtocol.decodeSteps(value) }.onSuccess { _steps.tryEmit(it) }
             }
-            CrpUuids.CHAR_STEPS -> log.gatt("notify FDD1 steps (CRP)", value)
+            CrpUuids.CHAR_STEPS -> {
+                // LC116 2026-12-11: 9 bytes = steps, distance (m), kcal as LE uint24, like classic FEE1.
+                val d = runCatching { MoyoungProtocol.decodeSteps(value) }
+                log.gatt("notify FDD1 steps" + d.fold({ " ${it.steps} st ${it.distanceMeters} m ${it.calories} kcal" }, { "" }), value)
+                d.onSuccess { _steps.tryEmit(it) }
+            }
             else -> log.gatt("notify ${uuid.short()}", value)
         }
     }

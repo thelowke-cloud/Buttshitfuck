@@ -182,4 +182,23 @@ class CrpProtocolTest {
         assertEquals("FD DA 10 06 03 04", enc(CrpProtocol.queryFwHash()))
         assertEquals("FD DA 10 07 09 02 00", enc(CrpProtocol.findDevice(false)))
     }
+
+    @Test fun lc116StepsPush() {
+        // FDD1 notification from the LC116, 2026-12-11 18:37:53
+        val r = MoyoungProtocol.decodeSteps(hex("6E 03 00 4C 02 00 30 00 00"))
+        assertEquals(878, r.steps)
+        assertEquals(588, r.distanceMeters)
+        assertEquals(48, r.calories)
+    }
+
+    @Test fun lc116AlarmListWithTwoAlarms() {
+        // Reply after Band Probe set slot 1 to 18:41 Mon-Fri; slot 0 is Da Halo's 07:16 Mon/Wed/Fri.
+        val f = CrpProtocol.decodeFrame(hex("FD DA 10 18 09 01 03 02 00 01 02 07 10 00 00 AA 01 01 02 12 29 00 00 BE"))
+        val list = CrpProtocol.decodeAlarmList(f)
+        assertEquals(listOf(0, 1), list.map { it.slot })
+        assertEquals(18, list[1].hour)
+        assertEquals(41, list[1].minute)
+        assertEquals(5, list[1].days.size)
+        assertFalse(java.time.DayOfWeek.SATURDAY in list[1].days)
+    }
 }

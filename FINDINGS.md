@@ -52,19 +52,19 @@ Legend: ✅ works · ⚠️ partial · ❌ fails · ⬜ not tested yet
 | # | Feature | Command(s) | Result | Notes | Sample frames |
 |---|---|---|---|---|---|
 | 0 | Connect + notifications | GATT, notify `FDD3`, `FDD1`, `2A19`, `2A37` | ✅ | Ready in 1.8 s | |
-| 0b | Key handshake | `1/41` | ⬜ | Needs the key typed into Band Probe | |
+| 0b | Key handshake | `1/41` | ✅ | 18:37: `00 01`, then `01 00`. Everything below works only after it | `RX FD DA 10 08 01 29 01 00` |
 | 1 | Read battery | read `0x2A19`, `3/6` | ✅ | `3/6` → `64 01 11` | |
 | 2 | Device info / firmware | `0x180A`, `3/3` | ✅ | `MOY-XHL2-1.0.0` | |
 | 3 | Sync time | `1/1` | ⚠️ | No reply (same in Da Halo). Effect unverified | |
-| 4 | Vibrate / find | `9/2 01` … `9/2 00` | ⬜ | Failed before the handshake. Retest; also try "Hold 15 s" | |
-| 5 | Live heart rate | `1/9 01` / `00` | ⬜ | Failed before the handshake. Da Halo got 92 bpm after 28 s | |
-| 6a | Set weekly alarm | `9/1 00 …` | ⬜ | | |
-| 6b | Read alarms | `9/1 03` | ⬜ | | |
+| 4 | Vibrate / find | `9/2 01` … `9/2 00` | ⬜ | Sent after the handshake (3.5 s and 1.5 s holds). Did it vibrate? Does Hold 15 s buzz throughout? | `TX FD DA 10 07 09 02 01` |
+| 5 | Live heart rate | `1/9 01`; `2A37` | ✅ | ~16 s after start, 2A37 streams bpm once a second (`06 44` = 68), then `1/9 <bpm>` ends the measurement ~12 s later. The app re-triggers, so it runs continuously. Stop → `1/9 FF` | `RX FD DA 10 07 01 09 44` |
+| 6a | Set weekly alarm | `9/1 00 …` | ⚠️ | Band stores it and returns the list (slot 1 18:41 / 18:42 Mon–Fri, mask `BE`). Did it vibrate at 18:41/18:42? | `TX FD DA 10 0F 09 01 00 01 01 02 12 2A 00 00 BE` |
+| 6b | Read alarms | `9/1 03` | ✅ | Returned Da Halo's 07:16 Mon/Wed/Fri alarm | `RX … 09 01 03 01 00 01 02 07 10 00 00 AA` |
 | 6c | Alarm off | `9/1 00` with enabled 0 | ⬜ | Not captured; same command | |
 | 6d | Delete / one-shot | | ❌ | Not captured; refused by the app | |
 | 7 | Sleep | `7/4`, `7/7`, `7/8` | ⬜ | Raw dump; format unknown until a recorded night | |
 | 8 | Read-only probe | `3/3`, `3/4`, `3/6`, `2/6`, `2/15 00 01`, `9/1 03`, `7/4` | ⬜ | | |
-| 9 | Steps push | notify `FDD1` | ⬜ | | |
+| 9 | Steps push | notify `FDD1` | ✅ | Every ~1 s while walking: steps, metres, kcal as 3× LE uint24, like classic `FEE1` | `6E 03 00 4C 02 00 30 00 00` = 878 steps, 588 m, 48 kcal |
 | 10 | Alarm actually wakes me | | ⬜ | Strength/duration/repeats; can it be dismissed on the band? | |
 
 ### Before the capture (2026-12-11 17:37, no handshake)
