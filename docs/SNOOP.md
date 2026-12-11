@@ -48,6 +48,17 @@ Easiest: **create a bug report**.
   the `.zip` to your computer.
 - Or with adb: `adb bugreport bugreport.zip`
 
+If Developer options has no "bug report" entry (some brands hide or rename it):
+
+- Search Settings for **"bug report"**. In Developer options it's often just called **Bug
+  report**, near the top, and it then asks *Interactive* / *Full*.
+- **Samsung:** dial `*#9900#` (SysDump) → *Run dumpstate/logcat* → *Copy to sdcard*. The files
+  land in the `log` folder of internal storage; send the whole folder or the `btsnoop_hci.log`
+  inside it.
+- **Xiaomi / Redmi / POCO:** dial `*#*#284#*#*`. A zip appears after a minute or two under
+  `MIUI/debug_log` in internal storage.
+- **With a computer:** enable USB debugging and run `adb bugreport bugreport.zip`.
+
 The log is inside the zip (usually `FS/data/misc/bluetooth/logs/btsnoop_hci.log`).
 `parse_snoop.py` finds it automatically, so you can pass the zip directly.
 
