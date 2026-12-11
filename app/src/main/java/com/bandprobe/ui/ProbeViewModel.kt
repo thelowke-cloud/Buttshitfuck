@@ -281,7 +281,11 @@ class ProbeViewModel(app: Application) : AndroidViewModel(app) {
         coroutineScope {
             val watchers = listOf(
                 launch(start = CoroutineStart.UNDISPATCHED) {
-                    client.stepsNotifications.collect { if (baseline == null) baseline = it.steps; latest = it.steps }
+                    client.stepsNotifications.collect {
+                        if (baseline == null) baseline = it.steps
+                        if (it.steps != latest) trace.append(" ${(System.currentTimeMillis() - t0) / 1000}s:${it.steps}")
+                        latest = it.steps
+                    }
                 },
                 launch(start = CoroutineStart.UNDISPATCHED) {
                     client.incoming.collect { inc -> if (CrpProtocol.decodeWearState(inc.frame) == false) removed = true }

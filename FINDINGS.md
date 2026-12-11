@@ -78,7 +78,7 @@ Legend: ✅ works · ⚠️ partial · ❌ fails · ⬜ not tested yet
 | 8 | Read-only probe | `3/3`, `3/4`, `3/6`, `2/6`, `2/15 00 01`, `9/1 03`, `7/4` | ⬜ | | |
 | 9 | Steps push | notify `FDD1` | ✅ | Every ~1 s while walking: steps, metres, kcal as 3× LE uint24, like classic `FEE1` | `6E 03 00 4C 02 00 30 00 00` = 878 steps, 588 m, 48 kcal |
 | 10 | Alarm actually wakes me | | ⚠️ | 18:42 and 19:07 alarms rang. Stops by itself after a few buzzes; no dismiss on the band. Too easy to sleep through on its own | |
-| 11 | Phone-driven wake-up | `9/2` loop until FDD1 steps +N or `3/7 00` | ⚠️ | 19:15, 5 s on / 2 s off ×9: buzzed, but walking produced **no** FDD1 step push, so it never stopped. Counter at start 1064 (FDD1 read). Next: read the counter during the loop; longer pauses | |
+| 11 | Phone-driven wake-up | `9/2` loop until FDD1 steps +20 or `3/7 00` | ✅ | 19:19: both runs stopped by walking: 3 s/12 s pattern after 22 s, 5 s/2 s after 28 s. Steps are counted and pushed even while buzzing. The pedometer holds back the first ~8–10 steps, then releases them at once (1064 → 1074, 1097 → 1105). The 19:15 run got no steps in 60 s: cause unknown | `notify FDD1 32 04 00 …` = 1074 |
 
 ### Before the capture (2026-12-11 17:37, no handshake)
 
