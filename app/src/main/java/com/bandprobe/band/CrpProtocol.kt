@@ -58,7 +58,11 @@ object CrpCmd {
     const val MEASURE_HR = 9               // 1/9   [1 start | 0 stop] -> 1/9 [bpm]
     const val MEASURE_SPO2 = 11            // 1/11  [1] -> ~43 s later 1/11 [percent] (Da Halo, 18:47 capture)
     const val MEASURE_STRESS = 14          // 1/14  [1] -> ~31 s later 1/14 [score]   (Da Halo, 18:48 capture)
-    const val QUERY_TIMING_HR_STATE = 6    // 2/6   -> interval minutes (0 = off)
+    const val QUERY_TIMING_HR_STATE = 6    // 2/6   -> 01 on the LC116 (HR log every 5 min)
+    // Band-side settings, set + query pairs from the Da Halo captures (18:47 and 22:24–22:25):
+    const val SEDENTARY = 4                // 1/4   [on, startH, endH, 3C, 32]; 2/4 -> same 5 bytes
+    const val HR_ALERT = 5                 // 1/5   [on, bpm]; 2/5 -> [on, bpm]
+    const val TIMING_HRV = 7               // 1/7   [n]; 2/7 -> [n]. 06 = HRV every 30 min, 01 = every 5 min
     const val QUERY_SLEEP = 14             // 2/14  [day] -> [day, (stage, h, m)*]
     const val QUERY_TIMING_HR = 15         // 2/15  [day, frameIndex] -> [day, frame, 144 x bpm]
     const val QUERY_SUPPORT_SPO2 = 37      // 2/37  -> 0 none, 1 sleep, 2 timing
@@ -100,6 +104,12 @@ object CrpCmd {
     val ALLOWED: Set<Pair<Int, Int>> = setOf(
         GROUP_DEVICE to SET_TIME,
         GROUP_DEVICE to MEASURE_HR,
+        GROUP_DEVICE to SEDENTARY,
+        GROUP_DEVICE to HR_ALERT,
+        GROUP_DEVICE to TIMING_HRV,
+        GROUP_HISTORY to SEDENTARY,
+        GROUP_HISTORY to HR_ALERT,
+        GROUP_HISTORY to TIMING_HRV,
         GROUP_DEVICE to MEASURE_SPO2,
         GROUP_DEVICE to MEASURE_STRESS,
         GROUP_DEVICE to BIND_KEY,
@@ -134,6 +144,7 @@ object CrpCmd {
         (3 to 0) to "FACTORY_RESET(!)", (3 to 1) to "SHUTDOWN(!)", (3 to 3) to "Q_FIRMWARE", (3 to 4) to "Q_FW_HASH",
         (3 to 6) to "Q_BATTERY", (3 to 7) to "WEAR_STATE", (3 to 14) to "RESTART(!)",
         (1 to 41) to "BIND_KEY", (9 to 0) to "VIBRATION", (9 to 1) to "ALARM", (9 to 2) to "FIND_DEVICE",
+        (1 to 4) to "SEDENTARY", (2 to 4) to "Q_SEDENTARY", (1 to 5) to "HR_ALERT", (2 to 5) to "Q_HR_ALERT",
         (2 to 13) to "Q_DAY_SUMMARY?", (2 to 18) to "Q_HALF_HOURS?", (2 to 19) to "Q_MINUTES?", (2 to 29) to "Q_FEATURES?",
         (7 to 4) to "SLEEP_LIST?", (7 to 7) to "SLEEP_7_7?", (7 to 8) to "SLEEP_7_8?",
     )
@@ -337,6 +348,62 @@ object CrpProtocol {
         if (p.size != 2 && p.size != 2 + 144) throw ProtocolException("2/15 reply has ${p.size} bytes, expected 2 or 146")
         val bpm = IntArray(144) { i -> (p.getOrNull(2 + i)?.toInt()?.and(0xFF) ?: 0).let { if (it in 30..220) it else 0 } }
         return HrTimelinePage(p[0].toInt() and 0xFF, p[1].toInt() and 0xFF, bpm)
+    }
+
+    // ---- band-side settings (Da Halo captures, 2026-12-11 18:47 and 22:24–22:25 Prague) ----
+
+    /**
+     * Band's own sedentary reminder. Da Halo: [01|00, 0A, 16, 3C, 32] = on/off, 10:00–22:00,
+     * every 60 min, (probably) under 50 steps. Only the hours are changed here, as Da Halo did
+     * (20 → 22); interval and step count stay as captured.
+     */
+    data class Sedentary(val on: Boolean, val startHour: Int, val endHour: Int, val intervalMin: Int = 60, val steps: Int = 50)
+
+    fun querySedentary() = Command(CrpCmd.SEDENTARY, ByteArray(0), "sedentary?", CrpCmd.GROUP_HISTORY)
+
+    fun setSedentary(s: Sedentary): Command {
+        require(s.startHour in 0..23 && s.endHour in 1..24 && s.startHour < s.endHour) { "hours out of range" }
+        require(s.intervalMin == 60 && s.steps == 50) { "only the captured interval (60 min) and step count (50)" }
+        val p = byteArrayOf(if (s.on) 1 else 0, s.startHour.toByte(), s.endHour.toByte(), 0x3C, 0x32)
+        return Command(CrpCmd.SEDENTARY, p, "SEDENTARY ${if (s.on) "on" else "off"} ${s.startHour}-${s.endHour}", CrpCmd.GROUP_DEVICE)
+    }
+
+    fun decodeSedentary(f: Frame): Sedentary {
+        val p = f.payload
+        if (f.group != CrpCmd.GROUP_HISTORY || f.cmd != CrpCmd.SEDENTARY || p.size != 5) throw ProtocolException("not a 2/4 reply: ${p.toHex()}")
+        val u = p.map { it.toInt() and 0xFF }
+        return Sedentary(u[0] != 0, u[1], u[2], u[3], u[4])
+    }
+
+    /** Band's own high heart-rate alert: [on, bpm]. Da Halo set 160 (A0) and 161 (A1). */
+    data class HrAlert(val on: Boolean, val bpm: Int)
+
+    fun queryHrAlert() = Command(CrpCmd.HR_ALERT, ByteArray(0), "HR alert?", CrpCmd.GROUP_HISTORY)
+
+    fun setHrAlert(a: HrAlert): Command {
+        require(a.bpm in 100..200) { "alert level must be 100..200 bpm" }
+        return Command(CrpCmd.HR_ALERT, byteArrayOf(if (a.on) 1 else 0, a.bpm.toByte()), "HR_ALERT ${if (a.on) "on" else "off"} ${a.bpm}", CrpCmd.GROUP_DEVICE)
+    }
+
+    fun decodeHrAlert(f: Frame): HrAlert {
+        val p = f.payload
+        if (f.group != CrpCmd.GROUP_HISTORY || f.cmd != CrpCmd.HR_ALERT || p.size != 2) throw ProtocolException("not a 2/5 reply: ${p.toHex()}")
+        return HrAlert(p[0].toInt() != 0, p[1].toInt() and 0xFF)
+    }
+
+    /** HRV auto-measure interval code. Only the two captured values. */
+    val HRV_INTERVALS = mapOf(1 to "every 5 min", 6 to "every 30 min")
+
+    fun queryHrvInterval() = Command(CrpCmd.TIMING_HRV, ByteArray(0), "HRV interval?", CrpCmd.GROUP_HISTORY)
+
+    fun setHrvInterval(code: Int): Command {
+        require(code in HRV_INTERVALS) { "HRV interval code must be one of ${HRV_INTERVALS.keys} (as captured)" }
+        return Command(CrpCmd.TIMING_HRV, byteArrayOf(code.toByte()), "HRV every ${HRV_INTERVALS[code]}", CrpCmd.GROUP_DEVICE)
+    }
+
+    fun decodeHrvInterval(f: Frame): Int {
+        if (f.group != CrpCmd.GROUP_HISTORY || f.cmd != CrpCmd.TIMING_HRV || f.payload.size != 1) throw ProtocolException("not a 2/7 reply")
+        return f.payload[0].toInt() and 0xFF
     }
 
     // ---- history logs Da Halo reads; formats from the 18:49 capture, meanings unconfirmed ----

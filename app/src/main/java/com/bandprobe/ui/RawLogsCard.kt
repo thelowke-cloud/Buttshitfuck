@@ -84,10 +84,11 @@ fun RawLogsCard(vm: ProbeViewModel) {
         val sum = raw.summary
         if (sum != null && sum.any { it != 0 }) {
             fun u32(o: Int) = sum[o] or (sum[o + 1] shl 8) or (sum[o + 2] shl 16) or (sum[o + 3] shl 24)
-            fun u16(o: Int) = sum[o] or (sum[o + 1] shl 8)
             val stepsNow = if (raw.date == now) today.steps?.steps else null
             Text(
-                "first ${u32(0)}" + (stepsNow?.let { " (steps now: $it)" } ?: "") + " · second ${u32(4)} · at 12: ${u16(12)}",
+                "steps? ${u32(0)}" + (stepsNow?.let { " (counter now: $it)" } ?: "") +
+                    " · active time? %.1f min".format(u32(4) / 60_000.0) +
+                    " · kcal? %.1f".format(u32(12) / 1000.0),
                 style = MaterialTheme.typography.bodySmall,
             )
             Text(sum.joinToString(" ") { "%02X".format(it) }, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)

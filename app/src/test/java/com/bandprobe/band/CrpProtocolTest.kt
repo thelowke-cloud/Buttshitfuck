@@ -302,4 +302,23 @@ class CrpProtocolTest {
             CrpProtocol.decodeLogPage(Frame(19, byteArrayOf(0, 1, 2, 3), 2), CrpCmd.QUERY_MINUTES, 2, 180)
         }
     }
+
+    @Test fun bandSettingsFromCapture() {
+        // Da Halo 22:25 (Prague): 1/4 01 0A 16 3C 32, 1/5 01 A1, 1/7 01; replies 2/4, 2/5, 2/7.
+        assertEquals("FD DA 10 0B 01 04 01 0A 16 3C 32", enc(CrpProtocol.setSedentary(CrpProtocol.Sedentary(true, 10, 22))))
+        assertEquals("FD DA 10 0B 01 04 00 0A 16 3C 32", enc(CrpProtocol.setSedentary(CrpProtocol.Sedentary(false, 10, 22))))
+        assertEquals(CrpProtocol.Sedentary(false, 10, 20), CrpProtocol.decodeSedentary(Frame(4, hex("00 0A 14 3C 32"), 2)))
+        assertThrows(IllegalArgumentException::class.java) { CrpProtocol.setSedentary(CrpProtocol.Sedentary(true, 10, 22, intervalMin = 30)) }
+        assertThrows(IllegalArgumentException::class.java) { CrpProtocol.setSedentary(CrpProtocol.Sedentary(true, 22, 10)) }
+
+        assertEquals("FD DA 10 08 01 05 01 A1", enc(CrpProtocol.setHrAlert(CrpProtocol.HrAlert(true, 161))))
+        assertEquals("FD DA 10 08 01 05 00 A1", enc(CrpProtocol.setHrAlert(CrpProtocol.HrAlert(false, 161))))
+        assertEquals(CrpProtocol.HrAlert(false, 160), CrpProtocol.decodeHrAlert(Frame(5, hex("00 A0"), 2)))
+
+        assertEquals("FD DA 10 07 01 07 01", enc(CrpProtocol.setHrvInterval(1)))
+        assertEquals("FD DA 10 07 01 07 06", enc(CrpProtocol.setHrvInterval(6)))
+        assertThrows(IllegalArgumentException::class.java) { CrpProtocol.setHrvInterval(3) }
+        assertEquals(1, CrpProtocol.decodeHrvInterval(Frame(7, hex("01"), 2)))
+        assertEquals("FD DA 10 06 02 04", enc(CrpProtocol.querySedentary()))
+    }
 }

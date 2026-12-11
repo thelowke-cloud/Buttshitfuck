@@ -58,6 +58,8 @@ Not captured: turning an alarm off, deleting an alarm, a one-shot alarm, a night
 
 ## Features (CRP)
 
+Capture times are Prague time (UTC+1). `parse_snoop.py` prints the computer's local zone: run it with `TZ=Europe/Prague`.
+
 Legend: ✅ works · ⚠️ partial · ❌ fails · ⬜ not tested yet
 
 | # | Feature | Command(s) | Result | Notes | Sample frames |
@@ -71,7 +73,7 @@ Legend: ✅ works · ⚠️ partial · ❌ fails · ⬜ not tested yet
 | 5 | Live heart rate | `1/9 01`; `2A37` | ✅ | ~16 s after start, 2A37 streams bpm once a second (`06 44` = 68), then `1/9 <bpm>` ends the measurement ~12 s later. The app re-triggers, so it runs continuously. Stop → `1/9 FF` | `RX FD DA 10 07 01 09 44` |
 | 6a | Set weekly alarm | `9/1 00 …` | ⚠️ | Band stores it and returns the list (slot 1 18:41 / 18:42 Mon–Fri, mask `BE`). Did it vibrate at 18:41/18:42? | `TX FD DA 10 0F 09 01 00 01 01 02 12 2A 00 00 BE` |
 | 6b | Read alarms | `9/1 03` | ✅ | Returned Da Halo's 07:16 Mon/Wed/Fri alarm | `RX … 09 01 03 01 00 01 02 07 10 00 00 AA` |
-| 6c | Alarm off | `9/1 00` with enabled 0 | ⬜ | Not captured; same command | |
+| 6c | Alarm off | `9/1 00` with enabled 0 | ✅ | 19:04 (app): `9/1 00 01 00 02 12 2A 00 00 BE` → list shows slot 1 off; same for slot 0 | `RX … 03 02 01 00 02 12 2A …` |
 | 6d | Delete / one-shot | | ❌ | Not captured; refused by the app | |
 | 6e | Vibration strength | `9/0` | ✅ | Read back 3. Alarm at 19:07 felt better at 3 than at 2 ("weird and soft"). Is anything above 3 possible? Da Halo never sent more than 3 | `RX FD DA 10 08 09 00 01 03` |
 | 6f | Vibration range | `9/0 00 01..05` | ✅ | 19:25: 1 accepted (reads back 1). 4 and 5 ignored (read back stays 3). **Range 1–3, 3 is the maximum** | `TX 09 00 00 05` → `RX 09 00 01 03` |
@@ -82,8 +84,14 @@ Legend: ✅ works · ⚠️ partial · ❌ fails · ⬜ not tested yet
 | 7e | HRV log? | `2/16 <day 0..6> <page 0..3>` | ⚠️ | 576 slots of 2.5 min per day, a value every 30 min: 18:49 capture had 45, 43, 23, 46, 56, 47 at 16:00–18:30. Named "timing HRV" in other CRP apps; Da Halo also sends `1/7 06` (every 6 × 5 min?). Synced and stored raw | `RX 02 10 00 02 … 2D …` |
 | 7f | Per-minute log | `2/19 <day 0..6> <page 0..7>` | ⚠️ | 8 pages × 180 = 1440 minutes. Starts at 14:56 (band put on), ends at capture time. Bytes mostly `0x80`–`0x94` (bit 7 set), a few without. Meaning unknown (activity? worn?). Stored raw | `RX 02 13 00 05 94 93 94 …` |
 | 7g | Half-hour log | `2/18 <day 0..6>` | ⚠️ | 48 × u16 LE. 14:30–18:30 filled, total 3509: not steps (~900 at that time). Stored raw | `RX 02 12 00 … 0D 03 AA 02 9E 04 …` |
-| 7h | Day summary | `2/13 <day 0..6>` | ⚠️ | 16 bytes. First u32 LE 388 → 418 → 922 across the capture, like steps. Stored raw | `RX 02 0D 00 9A 03 00 00 70 64 08 …` |
+| 7h | Day summary | `2/13 <day 0..6>` | ⚠️ | 16 bytes = 4 × u32 LE. Guess: steps (388 → 922 → 2029), active time in ms (always a multiple of 10 s: 260 000 → 1 650 000), 0, kcal × 1000 (61 774 → 135 943). Stored raw | `RX 02 0D 00 9A 03 00 00 70 64 08 …` |
 | 7i | Feature list? | `2/29` | ⚠️ | 20 bytes `00 01 02 … 0E 0F 11 1F 0D 2D 80`. Stored once | |
+| 7j | Sedentary reminder (band) | `1/4 [on, from, to, 3C, 32]`; read `2/4` | ⬜ | Captured 18:47 and 22:25: on/off, 10:00–22:00 (Da Halo moved 20 → 22), every 60 min, 50 steps (guess). The app changes on/off and the hours only | `TX 01 04 01 0A 16 3C 32` |
+| 7k | High HR alert (band) | `1/5 [on, bpm]`; read `2/5` | ⬜ | Captured 22:25: on at 160, 161, off. The app allows 100–200 | `TX 01 05 01 A1` |
+| 7l | HRV auto interval | `1/7 [n]`; read `2/7` | ⚠️ | `06` until 18:49, then `01`. The 2/16 log went from every 30 min to every 5 min at ~18:45: n × 5 min. Only 1 and 6 allowed | `TX 01 07 01` |
+| 7n | User profile | `1/0 [height cm, weight kg, age, sex, step length cm]` | ⬜ | Da Halo sends it on every connect. Changing a profile field in Da Halo sends a new 1/0 at once. Classic Moyoung has the same first 4 bytes. Sex: 0 = male, 1 = female (confirmed against Da Halo's profile screen; Gadgetbridge's comment agrees, its code has them swapped). No query seen, so the app keeps the profile itself. (Values not recorded here: personal) | |
+| 7o | Vibration off | `9/0 00 00` | ⬜ | Level 0 = off ("yes" from the user, 22:25:07) | `TX 09 00 00 00` |
+| 7m | Not decoded yet | `1/10 01` / `00` (HRV spot: start/stop, band pushes `1/10 FF FF` = no reading, also by itself every ~15–60 min), `1/33 00` (×3, 22:24:54), `1/33 00` may be the goal screen (user's guess) | ⬜ | | |
 | 8 | Read-only probe | `3/3`, `3/4`, `3/6`, `2/6`, `2/15 00 01`, `9/1 03`, `7/4` | ⬜ | | |
 | 9 | Steps push | notify `FDD1` | ✅ | Every ~1 s while walking: steps, metres, kcal as 3× LE uint24, like classic `FEE1` | `6E 03 00 4C 02 00 30 00 00` = 878 steps, 588 m, 48 kcal |
 | 10 | Alarm actually wakes me | | ⚠️ | 18:42 and 19:07 alarms rang. Stops by itself after a few buzzes; no dismiss on the band. Too easy to sleep through on its own | |

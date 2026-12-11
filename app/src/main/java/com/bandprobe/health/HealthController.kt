@@ -66,6 +66,14 @@ data class RawLogs(
     val features: String? = null,
 )
 
+/** Settings the band applies by itself (work without the phone). Null = not read yet. */
+data class BandSettings(
+    val sedentary: CrpProtocol.Sedentary? = null,
+    val hrAlert: CrpProtocol.HrAlert? = null,
+    val hrvInterval: Int? = null,
+    val message: String? = null,
+)
+
 data class MeasureState(val metric: Metric, val startedAt: Long, val expectedMs: Long, val live: Int? = null, val note: String? = null)
 
 data class HealthSettings(
@@ -142,6 +150,42 @@ class HealthController(
     )
 
     fun rawDayText(date: LocalDate): String = store.rawDayText(date) + (features?.let { "features(2/29): $it\n" } ?: "")
+
+    private val _bandSettings = MutableStateFlow(BandSettings())
+    val bandSettings: StateFlow<BandSettings> = _bandSettings.asStateFlow()
+
+    private suspend fun readBandSettings() {
+        val q1 = CrpProtocol.querySedentary()
+        val sed = client.send(q1, ResponseSpec.crp(q1, 3_000))?.let(CrpProtocol::decodeSedentary)
+        val q2 = CrpProtocol.queryHrAlert()
+        val hr = client.send(q2, ResponseSpec.crp(q2, 3_000))?.let(CrpProtocol::decodeHrAlert)
+        val q3 = CrpProtocol.queryHrvInterval()
+        val hrv = client.send(q3, ResponseSpec.crp(q3, 3_000))?.let(CrpProtocol::decodeHrvInterval)
+        _bandSettings.update { it.copy(sedentary = sed ?: it.sedentary, hrAlert = hr ?: it.hrAlert, hrvInterval = hrv ?: it.hrvInterval) }
+    }
+
+    /** Send one band setting, then read all three back so the screen shows what the band kept. */
+    private fun changeBandSetting(what: String, cmd: () -> com.bandprobe.band.Command) {
+        if (!client.isReady || !isCrp) { _bandSettings.update { it.copy(message = "Not connected") }; return }
+        scope.launch {
+            _bandSettings.update { it.copy(message = "$what…") }
+            val msg = try {
+                client.send(cmd(), null)
+                delay(300)
+                readBandSettings()
+                "$what: saved on the band"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                "$what failed: ${e.message}"
+            }
+            _bandSettings.update { it.copy(message = msg) }
+        }
+    }
+
+    fun setSedentary(s: CrpProtocol.Sedentary) = changeBandSetting("Sedentary reminder") { CrpProtocol.setSedentary(s) }
+    fun setHrAlert(a: CrpProtocol.HrAlert) = changeBandSetting("Heart-rate alert") { CrpProtocol.setHrAlert(a) }
+    fun setHrvInterval(code: Int) = changeBandSetting("HRV interval") { CrpProtocol.setHrvInterval(code) }
 
     private val _alarmMessage = MutableStateFlow<String?>(null)
     val alarmMessage: StateFlow<String?> = _alarmMessage.asStateFlow()
@@ -254,6 +298,7 @@ class HealthController(
                     f?.let { r -> _today.update { it.copy(vibration = CrpProtocol.decodeVibration(r)) } }
                 }
                 step("Alarms") { loadAlarms() }
+                step("Band settings") { readBandSettings() }
             }
         }
         _today.update { it.copy(syncing = null, lastSync = Instant.now(), syncProblems = problems) }
