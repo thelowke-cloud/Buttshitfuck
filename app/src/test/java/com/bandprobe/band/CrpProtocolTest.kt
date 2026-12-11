@@ -201,4 +201,14 @@ class CrpProtocolTest {
         assertEquals(5, list[1].days.size)
         assertFalse(java.time.DayOfWeek.SATURDAY in list[1].days)
     }
+
+    @Test fun vibrationStrengthFromCapture() {
+        // Da Halo, 2026-12-11 18:46-18:49: query 9/0 01 -> 01 02, set 9/0 00 03, query -> 01 03
+        assertEquals("FD DA 10 07 09 00 01", enc(CrpProtocol.queryVibration()))
+        assertEquals("FD DA 10 08 09 00 00 03", enc(CrpProtocol.setVibration(3)))
+        assertEquals(2, CrpProtocol.decodeVibration(CrpProtocol.decodeFrame(hex("FD DA 10 08 09 00 01 02"))))
+        assertEquals(3, CrpProtocol.decodeVibration(CrpProtocol.decodeFrame(hex("FD DA 10 08 09 00 01 03"))))
+        assertThrows(ProtocolException::class.java) { CrpProtocol.setVibration(4) }
+        assertThrows(ProtocolException::class.java) { CrpProtocol.setVibration(0) }
+    }
 }

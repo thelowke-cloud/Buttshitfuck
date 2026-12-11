@@ -30,6 +30,8 @@ import java.util.UUID
  *   - Alarms are 9/1: op 03 = list, op 00 + 8-byte body = set. Same body layout as classic
  *     Moyoung's 0xB9 alarm. The weekday mask had bit 7 set (Mon+Wed+Fri = 0xAA).
  *   - HR 1/9 and find 9/2 are the same bytes as below. Find was sent on, then off 3.5 s later.
+ *   - Vibration strength is 9/0 (second capture, 18:47): [01] query -> [01, level]; [00, level]
+ *     set (no reply). Da Halo moved it from 2 to 3 and the band kept 3.
  *   - Da Halo never sent 2/14 (ring sleep). Its sync polls 7/4, 7/7, 7/8 (all zeros: no night
  *     recorded yet), so the LC116's sleep format is still unknown.
  *
@@ -70,6 +72,12 @@ object CrpCmd {
     const val SLEEP_7_7 = 7                // 7/7   (13 B)
     const val SLEEP_7_8 = 8                // 7/8   (38 B)
 
+    const val VIBRATION = 0                // 9/0   [01] query -> [01, level]; [00, level] set
+    const val VIB_OP_SET = 0
+    const val VIB_OP_QUERY = 1
+    /** Levels seen in the capture: 2 (before) and 3 (Da Halo's choice). 1 = same command, unverified. */
+    val VIBRATION_LEVELS = 1..3
+
     const val ALARM_OP_SET = 0
     const val ALARM_OP_LIST = 3
 
@@ -91,6 +99,7 @@ object CrpCmd {
         GROUP_SYSTEM to QUERY_BATTERY,
         GROUP_ACTION to FIND_DEVICE,
         GROUP_ACTION to ALARM,
+        GROUP_ACTION to VIBRATION,
         GROUP_SLEEP7 to SLEEP_LIST,
         GROUP_SLEEP7 to SLEEP_7_7,
         GROUP_SLEEP7 to SLEEP_7_8,
@@ -106,7 +115,7 @@ object CrpCmd {
         (2 to 45) to "Q_TIMING_STRESS_STATE", (2 to 47) to "Q_TIMING_STRESS", (2 to 48) to "Q_SLEEP_STATE",
         (3 to 0) to "FACTORY_RESET(!)", (3 to 1) to "SHUTDOWN(!)", (3 to 3) to "Q_FIRMWARE", (3 to 4) to "Q_FW_HASH",
         (3 to 6) to "Q_BATTERY", (3 to 7) to "WEAR_STATE", (3 to 14) to "RESTART(!)",
-        (1 to 41) to "BIND_KEY", (9 to 1) to "ALARM", (9 to 2) to "FIND_DEVICE",
+        (1 to 41) to "BIND_KEY", (9 to 0) to "VIBRATION", (9 to 1) to "ALARM", (9 to 2) to "FIND_DEVICE",
         (7 to 4) to "SLEEP_LIST?", (7 to 7) to "SLEEP_7_7?", (7 to 8) to "SLEEP_7_8?",
     )
 
@@ -224,6 +233,21 @@ object CrpProtocol {
         val n = p[1].toInt() and 0xFF
         if (p.size != 2 + 8 * n) throw ProtocolException("alarm list says $n alarm(s) but has ${p.size - 2} bytes")
         return (0 until n).map { MoyoungProtocol.decodeAlarmBody(p.copyOfRange(2 + 8 * it, 10 + 8 * it)) }
+    }
+
+    fun queryVibration() = Command(CrpCmd.VIBRATION, byteArrayOf(CrpCmd.VIB_OP_QUERY.toByte()), "VIBRATION?", CrpCmd.GROUP_ACTION)
+
+    fun setVibration(level: Int): Command {
+        if (level !in CrpCmd.VIBRATION_LEVELS) throw ProtocolException("vibration level must be in ${CrpCmd.VIBRATION_LEVELS}")
+        return Command(CrpCmd.VIBRATION, byteArrayOf(CrpCmd.VIB_OP_SET.toByte(), level.toByte()), "VIBRATION = $level", CrpCmd.GROUP_ACTION)
+    }
+
+    fun isVibrationReply(f: Frame) = f.group == CrpCmd.GROUP_ACTION && f.cmd == CrpCmd.VIBRATION &&
+        f.payload.size >= 2 && f.payload[0].toInt() == CrpCmd.VIB_OP_QUERY
+
+    fun decodeVibration(f: Frame): Int {
+        if (!isVibrationReply(f)) throw ProtocolException("not a 9/0 vibration reply: ${f.payload.toHex()}")
+        return f.payload[1].toInt() and 0xFF
     }
 
     fun querySleep7(cmd: Int): Command {

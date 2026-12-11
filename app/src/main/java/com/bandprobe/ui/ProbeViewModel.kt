@@ -42,6 +42,7 @@ enum class Action(val title: String) {
     INFO("Device info / firmware"),
     TIME("Sync time (Europe/Prague)"),
     FIND("Vibrate / find band"),
+    VIBRATION("Vibration strength (9/0, CRP)"),
     HR("Live heart rate"),
     SET_ALARM("Set alarm"),
     READ_ALARMS("Read alarms"),
@@ -225,6 +226,34 @@ class ProbeViewModel(app: Application) : AndroidViewModel(app) {
             if (i < 5) delay(3_000)
         }
         "5 buzzes sent, 3 s apart. Count the buzzes you felt."
+    }
+
+    // ---------------------------------------------------------------- vibration strength (CRP)
+
+    private suspend fun readVibrationLevel(): Int {
+        val f = client.send(CrpProtocol.queryVibration(), ResponseSpec(3_000) { CrpProtocol.isVibrationReply(it) }, attempts = 2)
+            ?: throw BandException("no 9/0 reply")
+        return CrpProtocol.decodeVibration(f)
+    }
+
+    fun readVibration() = run(Action.VIBRATION) {
+        if (!isCrp) throw BandException("Only for CRP bands")
+        "level ${readVibrationLevel()}  (Da Halo moved it from 2 to 3)"
+    }
+
+    /** 9/0 [00, level] (no reply in the capture), then read it back. */
+    fun setVibration(level: Int) = run(Action.VIBRATION) {
+        if (!isCrp) throw BandException("Only for CRP bands")
+        val c = try {
+            CrpProtocol.setVibration(level)
+        } catch (e: ProtocolException) {
+            throw BandException(e.message ?: "refused")
+        }
+        client.send(c, null)
+        delay(300)
+        val back = readVibrationLevel()
+        (if (back == level) "✅ band reports level $back" else "⚠️ asked for $level, band reports $back") +
+            "\nTest it with Vibrate → Hold 15 s." + if (level == 1) "\n(level 1 wasn't in the capture)" else ""
     }
 
     private suspend fun buzz(holdMs: Long) {

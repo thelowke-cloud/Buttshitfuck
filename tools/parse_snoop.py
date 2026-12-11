@@ -75,7 +75,7 @@ CRP_NAMES = {
     (3, 6): "Q_BATTERY", (3, 7): "WEAR_STATE", (3, 14): "RESTART(!)",
     (9, 2): "FIND_DEVICE",
     # From the Da Halo capture of the LC116, 2026-12-11:
-    (1, 41): "BIND_KEY", (9, 1): "ALARM", (7, 4): "SLEEP_LIST?", (7, 7): "SLEEP_7_7?", (7, 8): "SLEEP_7_8?",
+    (1, 41): "BIND_KEY", (9, 0): "VIBRATION", (9, 1): "ALARM", (7, 4): "SLEEP_LIST?", (7, 7): "SLEEP_7_7?", (7, 8): "SLEEP_7_8?",
 }
 
 OUT_UUIDS = (0xFEE2, 0xFDD2)

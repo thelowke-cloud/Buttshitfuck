@@ -91,6 +91,7 @@ fun ProbeScreen(vm: ProbeViewModel, permissionsOk: Boolean, requestPermissions: 
                         TextButton(onClick = { vm.cancel(Action.FIND) }) { Text("Stop") }
                     }
                 }
+                item { VibrationCard(vm) }
                 item { HeartRateCard(vm) }
                 item { AlarmCard(vm) }
                 item { SimpleActionCard(vm, Action.READ_ALARMS) { Button(onClick = vm::readAlarms) { Text("Read alarms") } } }
@@ -245,6 +246,16 @@ private fun BindKeyField(vm: ProbeViewModel) {
         keyboardOptions = KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number),
         modifier = Modifier.fillMaxWidth(),
     )
+}
+
+@Composable
+private fun VibrationCard(vm: ProbeViewModel) {
+    val family by vm.client.family.collectAsState()
+    if (family != com.bandprobe.band.BandFamily.CRP) return
+    SimpleActionCard(vm, Action.VIBRATION, hint = "Level used by alarms and find. Seen in Da Halo: 2 (default) and 3.") {
+        OutlinedButton(onClick = vm::readVibration) { Text("Read") }
+        for (l in com.bandprobe.band.CrpCmd.VIBRATION_LEVELS) Button(onClick = { vm.setVibration(l) }) { Text("Set $l") }
+    }
 }
 
 @Composable

@@ -43,6 +43,17 @@ HCI snoop from a Nothing Phone bug report, decoded with `tools/parse_snoop.py`. 
 | Sync | polls `7/4`, `7/7`, `7/8` (all zeros), `2/15 <day> <page>` HR timeline (has values), `2/13`, `2/18`, `2/19` | No `2/14`. Sleep format still unknown (no night recorded yet) |
 | Wear state | `3/7 00` then `3/7 01` pushed | Band put on |
 
+Second capture (same day, 18:46–18:52, Da Halo settings):
+
+| What | Frames (TX → RX) | Meaning |
+|---|---|---|
+| Vibration strength | `9/0 01` → `01 02`; `9/0 00 03` (no reply); later `9/0 01` → `01 03` | Query / set the vibration level. Was 2, Da Halo set 3 |
+| Unknown setting | `1/5 01 A0`, then `1/5 00 A0` | On/off + 160. Maybe a high-heart-rate alert at 160 bpm |
+| Unknown setting | `1/4 01 0A 16 3C 32`, then `1/4 00 …`; query `2/4` → `00 0A 14 3C 32` | On/off + 10, 22 (was 20), 60, 50. Maybe a sedentary reminder (10–22 h, every 60 min) |
+| SpO2 measure | `1/11 01` → 43 s later `1/11 61` | 97 % |
+| Stress measure | `1/14 01` → 31 s later `1/14 2D` | 45 |
+| HRV | `1/10` → `FF FF` | no reading |
+
 Not captured: turning an alarm off, deleting an alarm, a one-shot alarm, a night of sleep.
 
 ## Features (CRP)
@@ -62,6 +73,7 @@ Legend: ✅ works · ⚠️ partial · ❌ fails · ⬜ not tested yet
 | 6b | Read alarms | `9/1 03` | ✅ | Returned Da Halo's 07:16 Mon/Wed/Fri alarm | `RX … 09 01 03 01 00 01 02 07 10 00 00 AA` |
 | 6c | Alarm off | `9/1 00` with enabled 0 | ⬜ | Not captured; same command | |
 | 6d | Delete / one-shot | | ❌ | Not captured; refused by the app | |
+| 6e | Vibration strength | `9/0` | ⬜ | Band is on 3 now (set by Da Halo). Alarm felt "weird and soft" at level 2 | |
 | 7 | Sleep | `7/4`, `7/7`, `7/8` | ⬜ | Raw dump; format unknown until a recorded night | |
 | 8 | Read-only probe | `3/3`, `3/4`, `3/6`, `2/6`, `2/15 00 01`, `9/1 03`, `7/4` | ⬜ | | |
 | 9 | Steps push | notify `FDD1` | ✅ | Every ~1 s while walking: steps, metres, kcal as 3× LE uint24, like classic `FEE1` | `6E 03 00 4C 02 00 30 00 00` = 878 steps, 588 m, 48 kcal |
