@@ -1,0 +1,111 @@
+package com.bandprobe.health
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.time.LocalDate
+import java.time.LocalDateTime
+
+/** Made-up nights; no real recordings. */
+class SleepTest {
+    private val date = LocalDate.of(2026, 12, 12)
+    private val after = LocalDateTime.of(2026, 12, 12, 13, 0)
+
+    /** Night minutes (0 = 20:00) with movement [awake] outside [sleepFrom, sleepTo) and [still] inside. */
+    private fun night(sleepFrom: Int, sleepTo: Int, awake: Int = 15, still: Int = 1, dataUntil: Int = NIGHT_MINUTES, wakeups: List<IntRange> = emptyList()): Night {
+        val m = IntArray(NIGHT_MINUTES) { i ->
+            when {
+                i >= dataUntil -> 0
+                i in sleepFrom until sleepTo && wakeups.none { i in it } -> 0x80 or still
+                else -> 0x80 or awake
+            }
+        }
+        return Night(date, m, IntArray(192), IntArray(384))
+    }
+
+    @Test fun joinTakesEveningOfPreviousDayAndMorningOfDay() {
+        val prev = IntArray(1440) { it }          // value = minute of day
+        val day = IntArray(1440) { 10_000 + it }
+        val j = Night.join(prev, day, 1440)
+        assertEquals(NIGHT_MINUTES, j.size)
+        assertEquals(1200, j[0])                   // 20:00 the evening before
+        assertEquals(1439, j[239])
+        assertEquals(10_000, j[240])               // midnight
+        assertEquals(10_000 + 719, j[NIGHT_MINUTES - 1]) // 11:59
+    }
+
+    @Test fun joinScalesForFiveMinuteSlotsAndMissingDays() {
+        val day = IntArray(288) { it + 1 }
+        val j = Night.join(null, day, 288)
+        assertEquals(192, j.size)
+        assertEquals(0, j[0])                      // no evening data
+        assertEquals(1, j[48])                     // 00:00 slot
+        assertEquals(144, j[191])                  // 11:55 slot
+    }
+
+    @Test fun findsTheMainSleep() {
+        // Asleep 23:00 (minute 180) to 07:00 (660), one 10-min wake-up at 03:00.
+        val n = night(180, 660, wakeups = listOf(420 until 430))
+        val e = SleepEstimator.estimate(n, after)
+        assertNotNull(e); e!!
+        assertTrue("onset ${e.onset}", e.onset in 178..186)
+        assertTrue("wake ${e.wake}", e.wake in 654..662)
+        assertTrue("awake ${e.awakeMin}", e.awakeMin in 10..25)
+        assertEquals(e.inBedMin, e.asleepMin + e.awakeMin)
+        assertTrue(e.efficiency in 90..99)
+        assertFalse(e.ongoing)
+        assertEquals(LocalDateTime.of(2026, 12, 11, 23, 0), n.timeAt(180))
+    }
+
+    @Test fun longWakeSplitsAndTheLongerPartWins() {
+        // 22:00–00:00 asleep, 2 h awake, 02:00–08:00 asleep.
+        val n = night(120, 720, wakeups = listOf(240 until 360))
+        val e = SleepEstimator.estimate(n, after)!!
+        assertTrue("onset ${e.onset}", e.onset in 358..366)
+    }
+
+    @Test fun shortRestIsNotANight() {
+        assertNull(SleepEstimator.estimate(night(300, 360), after))   // 1 h
+    }
+
+    @Test fun noDataNoSleep() {
+        val n = Night(date, IntArray(NIGHT_MINUTES), IntArray(192), IntArray(384))
+        assertFalse(n.hasData)
+        assertNull(SleepEstimator.estimate(n, after))
+    }
+
+    @Test fun stillAsleepWhileTheNightIsRunning() {
+        // Asleep since 23:00, data up to 03:00, it's 03:05 now.
+        val n = night(180, NIGHT_MINUTES, dataUntil = 420)
+        val e = SleepEstimator.estimate(n, LocalDateTime.of(2026, 12, 12, 3, 5))!!
+        assertTrue(e.ongoing)
+        assertTrue(e.wake in 415..420)
+    }
+
+    @Test fun heartRateDuringSleepOnly() {
+        val hr = IntArray(192) { 80 }
+        for (s in 36 until 132) hr[s] = 55       // 23:00–07:00
+        hr[60] = 48
+        val base = night(180, 660)
+        val e = SleepEstimator.estimate(base.copy(hr = hr), after)!!
+        assertEquals(48, e.lowestHr)
+        assertTrue("avg ${e.avgHr}", e.avgHr!! in 54..58)
+    }
+
+    @Test fun activityLevels() {
+        assertEquals(Activity.NONE, SleepEstimator.activity(0))
+        assertEquals(Activity.LITTLE, SleepEstimator.activity(0x82))
+        assertEquals(Activity.MODERATE, SleepEstimator.activity(0x85))
+        assertEquals(Activity.FREQUENT, SleepEstimator.activity(0x94))
+    }
+
+    @Test fun nightNamesAndAverages() {
+        assertEquals(LocalDate.of(2026, 12, 12), latestNightDate(LocalDateTime.of(2026, 12, 11, 23, 29)))
+        assertEquals(LocalDate.of(2026, 12, 11), latestNightDate(LocalDateTime.of(2026, 12, 11, 8, 0)))
+        assertEquals(java.time.LocalTime.of(23, 30), SleepEstimator.averageTime(listOf(180, 240)))
+        assertEquals("7 h 05 min", SleepEstimator.formatMinutes(425))
+    }
+}

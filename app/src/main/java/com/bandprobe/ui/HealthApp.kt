@@ -42,12 +42,13 @@ import java.time.Instant
 
 enum class Tab(val label: String, val icon: String) {
     TODAY("Today", "🏠"),
+    SLEEP("Sleep", "🌙"),
     MEASURE("Measure", "❤️"),
     ALARMS("Alarms", "⏰"),
     LAB("Lab", "🧪"),
 }
 
-/** The app shell: four tabs. Lab is the original test screen, unchanged. */
+/** The app shell: five tabs. Lab is the original test screen, unchanged. */
 @Composable
 fun HealthApp(
     vm: ProbeViewModel,
@@ -74,6 +75,7 @@ fun HealthApp(
         Box(Modifier.fillMaxSize().padding(inner).consumeWindowInsets(inner)) {
             when (tab) {
                 Tab.TODAY -> TodayScreen(vm, permissionsOk, requestPermissions, notificationsOk, requestNotifications, goTo = { tab = it })
+                Tab.SLEEP -> SleepScreen(vm, goTo = { tab = it })
                 Tab.MEASURE -> MeasureScreen(vm, goTo = { tab = it })
                 Tab.ALARMS -> AlarmsScreen(vm, goTo = { tab = it })
                 Tab.LAB -> ProbeScreen(vm, permissionsOk, requestPermissions)

@@ -59,15 +59,40 @@ fun GoalRing(progress: Float, size: Dp, center: @Composable () -> Unit) {
 fun HrDayChart(bpm: IntArray, modifier: Modifier = Modifier, height: Dp = 140.dp) =
     DayLineChart(bpm, "bpm", modifier, height, "No heart-rate log for this day yet.")
 
-/** "HH:MM" of slot [i] in a day split into [n] equal slots. */
-private fun slotTime(i: Int, n: Int): String { val m = i * 1440 / n; return "%02d:%02d".format(m / 60, m % 60) }
+/** "HH:MM" of slot [i] of [n] equal slots covering [span] minutes from minute-of-day [start]. */
+fun slotTime(i: Int, n: Int, start: Int = 0, span: Int = 1440): String { val m = (start + i * span / n) % 1440; return "%02d:%02d".format(m / 60, m % 60) }
+
+/** Five axis labels (start, quarters, end) as hours, e.g. 20 00 04 08 12. */
+fun axisHours(start: Int, span: Int): List<String> = (0..4).map { q -> "%02d".format(((start + q * span / 4) / 60) % 24).let { if (start == 0 && span == 1440 && q == 4) "24" else it } }
+
+@Composable
+fun AxisRow(labels: List<String>, leftPad: Boolean) {
+    Row(Modifier.fillMaxWidth()) {
+        if (leftPad) Text("    ", fontSize = 10.sp)
+        labels.forEachIndexed { i, l ->
+            Text(
+                l, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
+                textAlign = when (i) { 0 -> androidx.compose.ui.text.style.TextAlign.Start; labels.lastIndex -> androidx.compose.ui.text.style.TextAlign.End; else -> androidx.compose.ui.text.style.TextAlign.Center },
+            )
+        }
+    }
+}
 
 /**
  * One value per equal time slot over a day (0 = no value). Gaps stay gaps (the line breaks).
  * Tap or drag to read a slot. Hour labels every 6 h.
  */
 @Composable
-fun DayLineChart(bpm: IntArray, unit: String, modifier: Modifier = Modifier, height: Dp = 140.dp, emptyText: String = "No data for this day yet.") {
+fun DayLineChart(
+    bpm: IntArray,
+    unit: String,
+    modifier: Modifier = Modifier,
+    height: Dp = 140.dp,
+    emptyText: String = "No data for this day yet.",
+    startMinute: Int = 0,
+    spanMinutes: Int = 1440,
+) {
     val line = MaterialTheme.colorScheme.primary
     val grid = MaterialTheme.colorScheme.outlineVariant
     val cursorColor = MaterialTheme.colorScheme.onSurfaceVariant
@@ -82,8 +107,8 @@ fun DayLineChart(bpm: IntArray, unit: String, modifier: Modifier = Modifier, hei
     Column(modifier) {
         val sel = selected
         Text(
-            if (sel != null && bpm[sel] > 0) "${slotTime(sel, bpm.size)}  ·  ${bpm[sel]} $unit".trim()
-            else if (sel != null) "${slotTime(sel, bpm.size)}  ·  no value"
+            if (sel != null && bpm[sel] > 0) "${slotTime(sel, bpm.size, startMinute, spanMinutes)}  ·  ${bpm[sel]} $unit".trim()
+            else if (sel != null) "${slotTime(sel, bpm.size, startMinute, spanMinutes)}  ·  no value"
             else "Tap the chart to read a value",
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -140,16 +165,7 @@ fun DayLineChart(bpm: IntArray, unit: String, modifier: Modifier = Modifier, hei
                 }
             }
         }
-        Row(Modifier.fillMaxWidth()) {
-            Text("    ", fontSize = 10.sp)
-            listOf("00", "06", "12", "18", "24").forEachIndexed { i, l ->
-                Text(
-                    l, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
-                    textAlign = when (i) { 0 -> androidx.compose.ui.text.style.TextAlign.Start; 4 -> androidx.compose.ui.text.style.TextAlign.End; else -> androidx.compose.ui.text.style.TextAlign.Center },
-                )
-            }
-        }
+        AxisRow(axisHours(startMinute, spanMinutes), leftPad = true)
     }
 }
 

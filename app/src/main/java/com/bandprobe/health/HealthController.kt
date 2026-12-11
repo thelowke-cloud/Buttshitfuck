@@ -149,6 +149,12 @@ class HealthController(
         features = features,
     )
 
+    /** The night that ends on the morning of [date], from the stored logs. Reads files: call off the main thread. */
+    fun night(date: LocalDate): Night = Night.of(date, { store.log(DayLog.MINUTES, it) }, store::hrDay, { store.log(DayLog.HRV, it) })
+
+    /** Non-empty replies to the band's own sleep queries (7/x), kept until their format is decoded. */
+    fun sleepRaw(): List<String> = store.sleepRaw()
+
     fun rawDayText(date: LocalDate): String = store.rawDayText(date) + (features?.let { "features(2/29): $it\n" } ?: "")
 
     private val _bandSettings = MutableStateFlow(BandSettings())
@@ -288,12 +294,14 @@ class HealthController(
         if (isCrp) {
             step("Steps") { onSteps(MoyoungProtocol.decodeSteps(client.readCharacteristic(CrpUuids.SERVICE, CrpUuids.CHAR_STEPS)), force = true) }
             val today = LocalDate.now(zone)
-            for (day in 0..(if (full) 6 else 0)) {
+            // The periodic sync also finishes yesterday once after midnight, so the evening
+            // part of last night is complete (sleep uses 20:00–12:00).
+            for (day in 0..(if (full) 6 else 1)) {
                 if (day > 0 && store.isComplete(null, today.minusDays(day.toLong()), zone)) continue
                 step(if (day == 0) "Heart-rate log" else "Heart-rate log, $day day(s) ago") { fetchHrDay(day) }
             }
             // Logs Da Halo reads whose meaning is still being worked out: stored raw.
-            for (day in 0..(if (full) 6 else 0)) {
+            for (day in 0..(if (full) 6 else 1)) {
                 val date = today.minusDays(day.toLong())
                 val ago = if (day == 0) "" else ", $day day(s) ago"
                 for (kind in DayLog.entries) {
