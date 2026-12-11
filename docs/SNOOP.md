@@ -4,6 +4,18 @@ Use this when a feature isn't in Gadgetbridge or doesn't work on the LC116. Andr
 every Bluetooth packet; we record Da Halo doing the action once, then decode the frames with
 `tools/parse_snoop.py` and copy exactly what it sends.
 
+**Priority for the LC116: alarms.** The LC116 uses the CRP protocol (service `FDDA`), and no
+public source has the CRP alarm command. One capture of Da Halo setting an alarm is all we
+need. Best capture, in this order, noting the clock time of each step:
+
+1. set alarm slot 1 to **07:15, Mon+Wed+Fri, on**, save
+2. change it to **07:16**, save
+3. turn it **off**, save
+4. delete it (if Da Halo can)
+
+Different minutes and days make each field easy to spot in the bytes. Also useful while you're
+at it: a sleep sync, and "find band".
+
 ## 1. Enable the snoop log
 
 1. **Settings → About phone → tap "Build number" 7 times** to unlock Developer options.
@@ -50,25 +62,35 @@ python3 tools/parse_snoop.py btsnoop_hci.log
 python3 tools/parse_snoop.py btsnoop_hci.log --all     # also raw ATT ops on every handle
 ```
 
-Output: one line per reassembled Moyoung frame:
+Output: one line per reassembled frame. For the LC116 (CRP) it looks like:
 
 ```
-# data-out handle: 0x0010, data-in handle: 0x0012 (from traffic heuristic)
+# data-out handle: 0x0020, data-in handle: 0x0023 (from traffic heuristic)
+15:00:00.000  TX  h=0x0020  9/2   FIND_DEVICE            01  [CRP]
+15:00:00.003  RX  h=0x0023  3/3   Q_FIRMWARE             4D 4F 59 2D 52 31 4B 33 ...  [CRP]
+```
+
+and for a classic Moyoung band:
+
+```
 15:00:00.000  TX  h=0x0010  0x31 SYNC_TIME              68 A3 10 03 08  [V2]
-15:00:00.004  RX  h=0x0012  0x21 QUERY_ALARMS           01 01 02 1E 06 00 00 3E  [V2]
 ```
 
-`TX` = phone → band (writes to `FEE2`), `RX` = band → phone (notifications on `FEE3`).
-`[V1]`/`[V2]` is the header style Da Halo used. Command names come from Gadgetbridge; `?`
-means a command Gadgetbridge doesn't know.
+`TX` = phone → band (writes to `FDD2` / `FEE2`), `RX` = band → phone (notifications on
+`FDD3` / `FEE3`). CRP lines show `group/cmd`; names come from PulseLoopAndroid (CRP) or
+Gadgetbridge (classic), and `?` means nobody knows the command yet: the alarm command will
+show up as one of those.
 
 The data handles are taken from GATT discovery if it's in the capture. Android usually caches
 the GATT database, so it often isn't; the script then picks the handles whose traffic starts
-with `FE EA`. If that guesses wrong, pass `--out-handle` / `--in-handle` (see `--all` output).
+with `FD DA` / `FE EA`. If that guesses wrong, pass `--out-handle` / `--in-handle` (see `--all`
+output).
 
 ## 5. Add it to the app
 
-Add the exact bytes as a new command in `band/MoyoungProtocol.kt`, with a comment saying it
-came from a Da Halo capture (date, action), plus a unit test with the captured frame. Never
+Add the exact bytes as a new command in `band/CrpProtocol.kt` (LC116) or
+`band/MoyoungProtocol.kt` (classic), with a comment saying it came from a Da Halo capture
+(date, action), plus a unit test with the captured frame. For CRP, also add the (group, cmd)
+to `CrpCmd.ALLOWED`, or it is refused. Never
 add firmware/OTA, DFU, shutdown, factory-reset or watch-face commands, even if Da Halo sends
 them.

@@ -48,8 +48,11 @@ class BleLog(private val capacity: Int = 5000, private val clock: () -> Long = {
         entries.value.forEach { appendLine(it.format()) }
     }
 
-    private fun cmdOf(frame: ByteArray): String =
-        if (frame.size >= 5) MoyoungCmd.label(frame[4].toInt()) else "?"
+    private fun cmdOf(frame: ByteArray): String = when {
+        frame.size >= 6 && CrpProtocol.frameLength(frame) > 0 -> "CRP " + CrpCmd.label(frame[4].toInt() and 0xFF, frame[5].toInt() and 0xFF)
+        frame.size >= 5 -> MoyoungCmd.label(frame[4].toInt())
+        else -> "?"
+    }
 
     companion object {
         private val TIME: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss.SSS").withZone(ZoneId.systemDefault())

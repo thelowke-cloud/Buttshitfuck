@@ -125,16 +125,35 @@ object MoyoungCmd {
  */
 enum class ProtocolVersion { V1, V2, UNKNOWN }
 
-/** A complete decoded frame: command byte and payload (header and size stripped). */
-class Frame(val cmd: Int, val payload: ByteArray) {
-    override fun toString() = "Frame(${MoyoungCmd.label(cmd)}, ${payload.toHex()})"
-    override fun equals(other: Any?) = other is Frame && other.cmd == cmd && other.payload.contentEquals(payload)
-    override fun hashCode() = 31 * cmd + payload.contentHashCode()
+/**
+ * Which protocol family the band speaks, decided by the proprietary GATT service it exposes:
+ * MOYOUNG = service 0xFEEA ("Da Fit", Gadgetbridge's driver), CRP = service 0xFDDA (Moyoung's
+ * newer "crrepa" SDK, see CrpProtocol.kt).
+ */
+enum class BandFamily { MOYOUNG, CRP }
+
+/**
+ * A complete decoded frame (header and size stripped). Moyoung frames have only [cmd];
+ * CRP frames also have a [group] (>= 0).
+ */
+class Frame(val cmd: Int, val payload: ByteArray, val group: Int = -1) {
+    val label: String get() = if (group >= 0) CrpCmd.label(group, cmd) else MoyoungCmd.label(cmd)
+    override fun toString() = "Frame($label, ${payload.toHex()})"
+    override fun equals(other: Any?) =
+        other is Frame && other.cmd == cmd && other.group == group && other.payload.contentEquals(payload)
+    override fun hashCode() = 31 * (31 * cmd + group) + payload.contentHashCode()
 }
 
-/** A request to send: command + payload + a human label for the log. */
-class Command(val cmd: Int, val payload: ByteArray = ByteArray(0), val label: String = MoyoungCmd.name(cmd)) {
-    override fun toString() = "Command(${MoyoungCmd.label(cmd)} $label, ${payload.toHex()})"
+/** A request to send: command (+ CRP group) + payload + a human label for the log. */
+class Command(
+    val cmd: Int,
+    val payload: ByteArray = ByteArray(0),
+    val label: String = MoyoungCmd.name(cmd),
+    val group: Int = -1,
+) {
+    val family: BandFamily get() = if (group >= 0) BandFamily.CRP else BandFamily.MOYOUNG
+    val cmdLabel: String get() = if (group >= 0) CrpCmd.label(group, cmd) else MoyoungCmd.label(cmd)
+    override fun toString() = "Command($cmdLabel $label, ${payload.toHex()})"
 }
 
 class ProtocolException(message: String) : Exception(message)
@@ -179,7 +198,10 @@ object MoyoungProtocol {
         return out
     }
 
-    fun encodeFrame(command: Command, version: ProtocolVersion) = encodeFrame(command.cmd, command.payload, version)
+    fun encodeFrame(command: Command, version: ProtocolVersion): ByteArray {
+        if (command.group >= 0) throw ProtocolException("${command.cmdLabel} is a CRP command, not classic Moyoung")
+        return encodeFrame(command.cmd, command.payload, version)
+    }
 
     /**
      * Total frame length from the first fragment, or -1 if the header is invalid.
@@ -427,13 +449,16 @@ object MoyoungProtocol {
 // ---------------------------------------------------------------------------------------------
 
 /**
- * Reassembles notification fragments into frames (port of MoyoungPacketIn.putFragment, with
+ * Reassembles notification fragments into frames, for either framing via [lengthOf]
+ * (port of MoyoungPacketIn.putFragment, with
  * extra robustness: a new header restarts a stale frame, leftover bytes after a complete frame
  * are treated as the start of the next one, and a half-received frame expires after [staleMs]).
  */
 class FrameAssembler(
     private val staleMs: Long = 3000,
     private val clock: () -> Long = { System.currentTimeMillis() },
+    /** Total frame length from a header, or -1 if [it] doesn't start a frame. */
+    private val lengthOf: (ByteArray) -> Int = MoyoungProtocol::parseFrameLength,
 ) {
     sealed class Event {
         class Complete(val bytes: ByteArray) : Event()
@@ -462,13 +487,13 @@ class FrameAssembler(
         var data = fragment
         while (data.isNotEmpty()) {
             if (buffer.isEmpty()) {
-                val len = MoyoungProtocol.parseFrameLength(data)
+                val len = lengthOf(data)
                 if (len < 0) {
-                    events += Event.Dropped("fragment without valid FE EA header", data)
+                    events += Event.Dropped("fragment without a valid frame header", data)
                     return events
                 }
                 expected = len
-            } else if (data.size >= 4 && MoyoungProtocol.parseFrameLength(data) > 0 && startsWithHeader(data)) {
+            } else if (lengthOf(data) > 0) {
                 // A fresh header while a frame is pending: the previous frame was truncated.
                 events += Event.Dropped("new header before previous frame completed (have ${buffer.size}/$expected)", buffer)
                 reset()
@@ -485,9 +510,6 @@ class FrameAssembler(
         }
         return events
     }
-
-    private fun startsWithHeader(d: ByteArray) =
-        d[0] == MoyoungProtocol.HEADER_0.toByte() && d[1] == MoyoungProtocol.HEADER_1.toByte()
 }
 
 // ---------------------------------------------------------------------------------------------

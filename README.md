@@ -2,14 +2,31 @@
 
 A small personal Android lab tool that talks **directly over Bluetooth LE** to the
 **LC116** screenless fitness band (Shenzhen Lookcare; vendor app *Da Halo*, a rebrand of
-*Da Fit*, so it uses the **Moyoung protocol**). The goal is to find out which features can be
-controlled without the vendor app, then move the working parts into **Budík**.
+*Da Fit*). The goal is to find out which features can be controlled without the vendor app,
+then move the working parts into **Budík**.
+
+**The LC116 speaks CRP, not classic Moyoung.** The first connect (2026-12-11) showed GATT
+service `0xFDDA` (`FDD1`–`FDD6`) and no `0xFEEA`. That is Moyoung's newer "CRP"/crrepa SDK (the
+*Da Rings* family), which Gadgetbridge doesn't support. The app handles both families and
+picks one from the discovered services:
+
+| | classic Moyoung | CRP (LC116) |
+|---|---|---|
+| service | `FEEA` | `FDDA` |
+| write / notify | `FEE2` / `FEE3` (+ `FEE1` steps) | `FDD2` / `FDD3` (+ `FDD1` steps; `FDD5`/`FDD6` OTA, never touched) |
+| frame | `FE EA <10 or 20+hi> <len> <cmd> payload` | `FD DA <10+hi> <len> <group> <cmd> payload` |
+| source | Gadgetbridge Moyoung driver | PulseLoopAndroid's CRP driver (see below) |
 
 Function over looks. Every button either shows a result or a clear error, and the raw frames
 are always in the log panel.
 
 > Contains logic ported from [Gadgetbridge](https://codeberg.org/Freeyourgadget/Gadgetbridge)'s
 > Moyoung driver (AGPL-3.0). For private, personal use: keep this repository private.
+>
+> CRP framing, commands and sleep dating are ported from
+> [PulseLoopAndroid](https://github.com/foureight84/PulseLoopAndroid) (CC BY 4.0) by foureight84,
+> `ring/CRPProtocol.kt` and `ring/CRPDecoder.kt`, which in turn come from the vendor's Da Rings
+> app and were checked against real CRP rings (Colmi R11 / R100), not the LC116.
 
 ## Build
 
@@ -41,12 +58,27 @@ manager you use).
    Android 8–11: location, which old Android needs for BLE scans).
 3. **Scan**. Devices named `LC116` are marked ★ and sorted first. Tap one to connect. Or type
    the MAC in the "connect directly" field (pre-filled with the unit's `D9:D3:A7:41:71:55`).
-4. On connect the app discovers services, requests MTU 512, enables notifications on `FEE3`
-   (data in), `FEE1` (steps), battery and heart rate, reads Device Information and detects the
-   protocol version from the manufacturer name (`MOYOUNG` → V1, `MOYOUNG-V2` → V2). The
-   connection card shows the detected version, MTU, write-chunk size and firmware strings.
+4. On connect the app discovers services, requests MTU 512, picks the protocol family
+   (`FEEA` → classic, `FDDA` → CRP), enables notifications on the data-in characteristic
+   (`FEE3` / `FDD3`), steps (`FEE1` / `FDD1`), battery and heart rate, and reads Device
+   Information. For classic bands it detects V1/V2 from the manufacturer name (`MOYOUNG` → V1,
+   `MOYOUNG-V2` → V2). The connection card shows the family, MTU, write-chunk size and
+   firmware strings.
 
-### Buttons
+### Buttons on a CRP band (LC116)
+
+| Button | What it sends | What you should see |
+|---|---|---|
+| **Read battery** | GATT read of `0x2A19` | `NN%` |
+| **Read device info** | `0x180A` reads (the LC116 only has serial `2A25`, software `2A28`, manufacturer `2A29`) plus CRP `3/3` firmware query | strings, CRP firmware (e.g. `MOY-…`), MTU |
+| **Sync time** | `1/1` + LE "GMT+8" epoch + `08` | "sent …" |
+| **Vibrate** / **Buzz ×5** | `9/2 01` (find device) | the band buzzes |
+| **Live heart rate** | `1/9 01` start, `1/9 00` stop; result `1/9 <bpm>` (40–200 valid); band pushes `3/7 00` if not worn | bpm |
+| **Set / delete / read alarms** | **nothing**: no CRP alarm command is known yet | a red error asking for a Da Halo capture |
+| **Sync sleep** | `2/14 <day>` for day 0, 1, 2 (30 s each) | sessions as below. The band's "day" turns over at 20:00; a warning appears within 5 min of it |
+| **Run fetch replica** | read-only CRP queries: `3/3` firmware, `3/6` battery, `2/37` SpO2 support, `2/6` all-day HR interval, `2/15 00 00` HR timeline, `2/14 00` sleep | ✅/❌ per query with raw bytes, and why Gadgetbridge hangs |
+
+### Buttons on a classic Moyoung band
 
 | Button | What it sends | What you should see |
 |---|---|---|
@@ -94,6 +126,7 @@ sends unprompted show as `unsolicited frame`.
 app/src/main/java/com/bandprobe/
   band/                      <- no UI dependencies; copy this package into Budík
     MoyoungProtocol.kt       pure encode/decode: frames, chunks, reassembly, commands, alarms, battery, HR, steps
+    CrpProtocol.kt           pure CRP (FDDA) framing, safe-command allowlist, HR/wear/firmware/sleep decoders
     MoyoungSleep.kt          pure sleep decoding: triples -> entries -> sessions/stage blocks
     MoyoungClient.kt         Android BLE: scan, connect, discovery, MTU, notifications,
                              serial GATT ops + serial command queue with timeouts/retries, Flows
@@ -110,7 +143,13 @@ plain Kotlin + `java.time` and are covered by unit tests.
 
 ## Safety
 
-Only commands that appear in Gadgetbridge's Moyoung driver are implemented. There is **no**
-firmware/OTA, DFU, shutdown (`0x51`), factory-reset or watch-face command anywhere in the app,
-and no free-form "send raw bytes" box. If a feature is missing, capture what Da Halo sends
+Classic commands are only ones that appear in Gadgetbridge's Moyoung driver. CRP commands come
+from PulseLoopAndroid (vendor-app derived; not from Gadgetbridge, not yet from a Da Halo
+capture of the LC116). `CrpProtocol.encodeFrame` only encodes (group, cmd) pairs on an explicit
+allowlist (`CrpCmd.ALLOWED`: set time, HR measure, find, firmware/battery queries, and
+read-only history queries). Factory reset `3/0`, shutdown `3/1`, restart `3/14`, Gomore
+group 7 and everything else are refused before anything is written, and the OTA
+characteristics `FDD5`/`FDD6` are never written. There is **no** firmware/OTA, DFU, shutdown
+(`0x51`), factory-reset or watch-face command anywhere in the app, and no free-form "send raw
+bytes" box. If a feature is missing, capture what Da Halo sends
 first (see [docs/SNOOP.md](docs/SNOOP.md)) and add exactly that.

@@ -1,0 +1,137 @@
+package com.bandprobe.band
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.time.LocalDateTime
+
+class CrpProtocolTest {
+
+    private fun hex(s: String) = s.hexToBytes()
+    private fun enc(c: Command) = CrpProtocol.encodeFrame(c).toHex()
+
+    @Test fun findDeviceFrame() = assertEquals("FD DA 10 07 09 02 01", enc(CrpProtocol.findDevice(true)))
+    @Test fun hrStartStop() {
+        assertEquals("FD DA 10 07 01 09 01", enc(CrpProtocol.measureHeartRate(true)))
+        assertEquals("FD DA 10 07 01 09 00", enc(CrpProtocol.measureHeartRate(false)))
+    }
+    @Test fun firmwareQuery() = assertEquals("FD DA 10 06 03 03", enc(CrpProtocol.queryFirmware()))
+    @Test fun batteryQuery() = assertEquals("FD DA 10 06 03 06", enc(CrpProtocol.queryBattery()))
+    @Test fun sleepQuery() = assertEquals("FD DA 10 07 02 0E 01", enc(CrpProtocol.querySleep(1)))
+
+    @Test fun setTimeIsLittleEndianGmt8() {
+        // Same instant as the classic doc fixture FE EA 20 0A 31 68 A3 10 03 08, little-endian here.
+        assertEquals("FD DA 10 0B 01 01 03 10 A3 68 08", enc(CrpProtocol.setTime(LocalDateTime.of(2025, 8, 18, 19, 35, 31))))
+    }
+
+    @Test fun dangerousCommandsAreRefused() {
+        for (cmd in listOf(0, 1, 14)) {
+            assertThrows(ProtocolException::class.java) { CrpProtocol.encodeFrame(Command(cmd, ByteArray(0), "x", CrpCmd.GROUP_SYSTEM)) }
+        }
+        // Anything not explicitly allowed, e.g. Gomore group 7 or an unknown cmd, is refused too.
+        assertThrows(ProtocolException::class.java) { CrpProtocol.encodeFrame(Command(0, ByteArray(0), "x", 7)) }
+        assertThrows(ProtocolException::class.java) { CrpProtocol.encodeFrame(Command(99, ByteArray(0), "x", 2)) }
+        // And classic commands can't be sent through the CRP encoder (or vice versa).
+        assertThrows(ProtocolException::class.java) { CrpProtocol.encodeFrame(MoyoungProtocol.findBand()) }
+        assertThrows(ProtocolException::class.java) { MoyoungProtocol.encodeFrame(CrpProtocol.findDevice(true), ProtocolVersion.V2) }
+    }
+
+    @Test fun lengthAndDecode() {
+        val f = hex("FD DA 10 07 01 09 4A")
+        assertEquals(7, CrpProtocol.frameLength(f))
+        assertEquals(-1, CrpProtocol.frameLength(hex("FE EA 20 07 01 09 4A")))
+        assertEquals(-1, CrpProtocol.frameLength(hex("FD DA 10 03")))
+        assertEquals(0x106, CrpProtocol.frameLength(hex("FD DA 11 06")))
+        val d = CrpProtocol.decodeFrame(f)
+        assertEquals(1, d.group)
+        assertEquals(9, d.cmd)
+        assertEquals(74, CrpProtocol.decodeHeartRate(d))
+        assertNull(CrpProtocol.decodeHeartRate(CrpProtocol.decodeFrame(hex("FD DA 10 07 01 09 FF"))))
+        assertEquals("1/9 MEASURE_HR", d.label)
+    }
+
+    @Test fun wearState() {
+        assertEquals(false, CrpProtocol.decodeWearState(CrpProtocol.decodeFrame(hex("FD DA 10 07 03 07 00"))))
+        assertEquals(true, CrpProtocol.decodeWearState(CrpProtocol.decodeFrame(hex("FD DA 10 07 03 07 01"))))
+        assertNull(CrpProtocol.decodeWearState(CrpProtocol.decodeFrame(hex("FD DA 10 07 01 09 01"))))
+    }
+
+    @Test fun firmwareString() {
+        assertEquals("MOY-R1K3-2.1.6", CrpProtocol.decodeFirmware("MOY-R1K3-2.1.6".toByteArray() + byteArrayOf(0)))
+        assertThrows(ProtocolException::class.java) { CrpProtocol.decodeFirmware(hex("01 02 03")) }
+    }
+
+    @Test fun matcherChecksDay() {
+        val q = CrpProtocol.querySleep(1)
+        assertTrue(CrpProtocol.matches(Frame(14, hex("01 01 17 00"), 2), q))
+        assertFalse(CrpProtocol.matches(Frame(14, hex("00 01 17 00"), 2), q))
+        assertFalse(CrpProtocol.matches(Frame(14, hex("01"), 3), q))
+        assertTrue(CrpProtocol.matches(Frame(3, hex("41"), 3), CrpProtocol.queryFirmware()))
+    }
+
+    @Test fun assemblerWithCrpFraming() {
+        val a = FrameAssembler(lengthOf = CrpProtocol::frameLength)
+        assertTrue(a.push(hex("FD DA 10 07 02")).isEmpty())
+        assertEquals(
+            listOf("FD DA 10 07 02 0E 01"),
+            a.push(hex("0E 01")).filterIsInstance<FrameAssembler.Event.Complete>().map { it.bytes.toHex() },
+        )
+        // Second header splits cleanly into its own frame.
+        val a2 = FrameAssembler(lengthOf = CrpProtocol::frameLength)
+        val ev2 = a2.push(hex("FD DA 10 07 02 0E 01")) + a2.push(hex("FD DA 10 07 01 09 4A"))
+        assertEquals(
+            listOf("FD DA 10 07 02 0E 01", "FD DA 10 07 01 09 4A"),
+            ev2.filterIsInstance<FrameAssembler.Event.Complete>().map { it.bytes.toHex() },
+        )
+    }
+
+    // Real CRP sleep reply (group 2 / cmd 14) from a Colmi R11 on CRP firmware, via PulseLoop.
+    private val realNight = hex(
+        "0001010702011301013702020901021302022501022d02030201031302031801032103040801040e03043001050002051501052502052d01053403053901061102063301063a03071301072c000805",
+    )
+
+    @Test fun realSleepNight() {
+        val now = LocalDateTime.of(2025, 8, 18, 10, 0)
+        val (day, entries) = CrpProtocol.parseSleep(realNight, now)
+        assertEquals(0, day)
+        val s = MoyoungSleep.buildSession(entries, "CRP day 0")!!
+        assertEquals(LocalDateTime.of(2025, 8, 18, 1, 7), s.start)
+        assertEquals(LocalDateTime.of(2025, 8, 18, 8, 5), s.end)
+        assertFalse(s.openEnded)
+        assertEquals(418L, s.totalSleep.toMinutes())
+        val t = s.stageTotals().mapValues { it.value.toMinutes() }
+        assertEquals(245L, t[SleepStage.LIGHT])
+        assertEquals(110L, t[SleepStage.DEEP])
+        assertEquals(63L, t[SleepStage.REM])
+    }
+
+    @Test fun sleepAcrossMidnightIsDatedToTheEveningBefore() {
+        // day 1, asked at 21:00: band "today" is tomorrow, so day 1 = the night ending this morning.
+        val now = LocalDateTime.of(2025, 8, 18, 21, 0)
+        val (_, e) = CrpProtocol.parseSleep(hex("01 01 17 00 02 01 1E 00 07 00"), now)
+        assertEquals(LocalDateTime.of(2025, 8, 17, 23, 0), e.first().time)
+        assertEquals(LocalDateTime.of(2025, 8, 18, 1, 30), e[1].time)
+        assertEquals(LocalDateTime.of(2025, 8, 18, 7, 0), e.last().time)
+    }
+
+    @Test fun emptyAndBadSleep() {
+        assertTrue(CrpProtocol.parseSleep(hex("02"), LocalDateTime.of(2025, 8, 18, 9, 0)).second.isEmpty())
+        assertThrows(ProtocolException::class.java) { CrpProtocol.parseSleep(hex("00 01 17"), LocalDateTime.now()) }
+        assertThrows(ProtocolException::class.java) { CrpProtocol.parseSleep(ByteArray(0), LocalDateTime.now()) }
+    }
+
+    @Test fun rollover() {
+        assertTrue(CrpProtocol.nearSleepRollover(LocalDateTime.of(2025, 1, 1, 19, 57)))
+        assertTrue(CrpProtocol.nearSleepRollover(LocalDateTime.of(2025, 1, 1, 20, 4)))
+        assertFalse(CrpProtocol.nearSleepRollover(LocalDateTime.of(2025, 1, 1, 20, 5)))
+    }
+
+    @Test fun logLabelsCrpFrames() {
+        val log = BleLog(clock = { 0L })
+        log.rxFrame(hex("FD DA 10 07 01 09 4A"))
+        assertTrue(log.entries.value.last().format(), log.entries.value.last().format().contains("CRP 1/9 MEASURE_HR"))
+    }
+}

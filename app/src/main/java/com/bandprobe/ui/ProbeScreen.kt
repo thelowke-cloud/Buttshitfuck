@@ -152,7 +152,8 @@ private fun ConnectionCard(vm: ProbeViewModel, state: ConnState) {
             }
             Text(label, color = color, fontWeight = FontWeight.Bold)
             link?.let { l ->
-                Mono("${l.address}  protocol ${l.detected} (using ${l.effective})  MTU ${l.mtu}  chunk ${l.chunkSize} B")
+                val proto = if (l.family == com.bandprobe.band.BandFamily.CRP) "CRP (FDDA)" else "Moyoung FEEA ${l.detected} (using ${l.effective})"
+                Mono("${l.address}  $proto  MTU ${l.mtu}  chunk ${l.chunkSize} B")
             }
             info?.let { i ->
                 Mono("manufacturer: ${i.manufacturer ?: "-"}   model: ${i.model ?: "-"}")
@@ -291,8 +292,17 @@ private fun AlarmCard(vm: ProbeViewModel) {
     var mode by rememberSaveable { mutableStateOf(AlarmMode.BOTH) }
     var showPicker by remember { mutableStateOf(false) }
 
+    val family by vm.client.family.collectAsState()
     SimpleActionCard(vm, Action.SET_ALARM, extra = {
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (family == com.bandprobe.band.BandFamily.CRP) {
+                Text(
+                    "This band uses the CRP protocol. Its alarm command is unknown, so these buttons send nothing. " +
+                        "Capture Da Halo setting an alarm (docs/SNOOP.md).",
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("Slot")
                 TextButton(onClick = { if (slot > 0) slot-- }) { Text("−") }

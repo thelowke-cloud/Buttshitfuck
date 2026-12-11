@@ -36,7 +36,7 @@ class MoyoungSleepTest {
         assertEquals(SleepStage.REM, entries[3].stage)
         assertEquals(SleepStage.AWAKE, entries[4].stage)
 
-        val s = MoyoungSleep.buildSession(entries, SleepRequest.TODAY)!!
+        val s = MoyoungSleep.buildSession(entries, SleepRequest.TODAY.label)!!
         assertEquals(LocalDateTime.of(2026, 12, 10, 23, 30), s.start)
         assertEquals(LocalDateTime.of(2026, 12, 11, 6, 30), s.end)
         assertFalse(s.openEnded)
@@ -58,7 +58,7 @@ class MoyoungSleepTest {
 
     @Test fun openEndedSessionIsFlagged() {
         val entries = MoyoungSleep.parseEntries("01 17 00  02 01 00".hexToBytes(), SleepRequest.TODAY, morning)
-        val s = MoyoungSleep.buildSession(entries, SleepRequest.TODAY)!!
+        val s = MoyoungSleep.buildSession(entries, SleepRequest.TODAY.label)!!
         assertTrue(s.openEnded)
         assertEquals(Duration.ofMinutes(120), s.totalSleep)
         assertTrue(s.warnings.any { it.contains("end time unknown") })
@@ -66,13 +66,13 @@ class MoyoungSleepTest {
 
     @Test fun unknownStageIsKeptAndWarned() {
         val entries = MoyoungSleep.parseEntries("05 01 00  00 02 00".hexToBytes(), SleepRequest.TODAY, morning)
-        val s = MoyoungSleep.buildSession(entries, SleepRequest.TODAY)!!
+        val s = MoyoungSleep.buildSession(entries, SleepRequest.TODAY.label)!!
         assertEquals(SleepStage.UNKNOWN, s.blocks.single().stage)
         assertTrue(s.warnings.any { it.contains("unknown stage") })
     }
 
     @Test fun emptyPayloadMeansNoSession() {
-        assertNull(MoyoungSleep.buildSession(MoyoungSleep.parseEntries(ByteArray(0), SleepRequest.TODAY, morning), SleepRequest.TODAY))
+        assertNull(MoyoungSleep.buildSession(MoyoungSleep.parseEntries(ByteArray(0), SleepRequest.TODAY, morning), SleepRequest.TODAY.label))
     }
 
     @Test(expected = ProtocolException::class)
@@ -92,8 +92,8 @@ class MoyoungSleepTest {
     }
 
     @Test fun lastNightPicksLatestEnd() {
-        val today = MoyoungSleep.buildSession(MoyoungSleep.parseEntries(night, SleepRequest.TODAY, morning), SleepRequest.TODAY)!!
-        val yesterday = MoyoungSleep.buildSession(MoyoungSleep.parseEntries(night, SleepRequest.YESTERDAY, morning), SleepRequest.YESTERDAY)!!
+        val today = MoyoungSleep.buildSession(MoyoungSleep.parseEntries(night, SleepRequest.TODAY, morning), SleepRequest.TODAY.label)!!
+        val yesterday = MoyoungSleep.buildSession(MoyoungSleep.parseEntries(night, SleepRequest.YESTERDAY, morning), SleepRequest.YESTERDAY.label)!!
         assertEquals(today, MoyoungSleep.lastNight(listOf(yesterday, today)))
     }
 }

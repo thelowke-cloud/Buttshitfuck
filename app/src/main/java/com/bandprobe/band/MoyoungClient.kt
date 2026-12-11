@@ -38,7 +38,9 @@ open class BandException(message: String) : Exception(message)
 class BandTimeoutException(message: String) : BandException(message)
 
 /**
- * BLE transport for Moyoung bands. No UI dependencies: state is exposed as Flows, errors as
+ * BLE transport for Moyoung bands, both families: classic (service 0xFEEA, `FE EA` frames,
+ * what Gadgetbridge speaks) and CRP (service 0xFDDA, `FD DA` frames, see CrpProtocol.kt). The
+ * family is chosen from the discovered services. No UI dependencies: state is exposed as Flows, errors as
  * [BandException]s from suspend functions. Every GATT operation is serialised and has a
  * timeout, so nothing can wait forever.
  *
@@ -78,6 +80,7 @@ class MoyoungClient(
         val address: String,
         val mtu: Int,
         val chunkSize: Int,
+        val family: BandFamily,
         val detected: ProtocolVersion,
         val effective: ProtocolVersion,
         val writeType: String,
@@ -99,7 +102,11 @@ class MoyoungClient(
     ) {
         companion object {
             fun sameCmd(cmd: Int, timeoutMs: Long, optional: Boolean = false) =
-                ResponseSpec(timeoutMs, optional) { it.cmd == cmd }
+                ResponseSpec(timeoutMs, optional) { it.group < 0 && it.cmd == cmd }
+
+            /** Reply on the same group/cmd (and, for day-indexed history queries, the same day). */
+            fun crp(command: Command, timeoutMs: Long, optional: Boolean = false) =
+                ResponseSpec(timeoutMs, optional) { CrpProtocol.matches(it, command) }
         }
     }
 
@@ -126,6 +133,10 @@ class MoyoungClient(
 
     private val _battery = MutableSharedFlow<BatteryReading>(extraBufferCapacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     val batteryNotifications: SharedFlow<BatteryReading> = _battery.asSharedFlow()
+
+    private val _family = MutableStateFlow<BandFamily?>(null)
+    /** Protocol family of the connected band, null until services are discovered. */
+    val family: StateFlow<BandFamily?> = _family.asStateFlow()
 
     private val _stdHeartRate = MutableSharedFlow<Int>(extraBufferCapacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     /** bpm from the standard Heart Rate profile (0x2A37), which some Moyoung bands use instead. */
@@ -160,7 +171,8 @@ class MoyoungClient(
     @Volatile private var responseWaiter: ResponseWaiter? = null
     @Volatile private var connectDeferred: CompletableDeferred<Unit>? = null
 
-    private val assembler = FrameAssembler()
+    private val assemblerLock = Any()
+    private var assembler = FrameAssembler()
     private var scanStopJob: Job? = null
 
     val isReady: Boolean get() = _state.value == ConnState.Ready
@@ -207,7 +219,8 @@ class MoyoungClient(
             } catch (_: SecurityException) {
                 null
             }
-            val moyoung = result.scanRecord?.serviceUuids?.contains(ParcelUuid(MoyoungUuids.SERVICE)) == true
+            val uuids = result.scanRecord?.serviceUuids
+            val moyoung = uuids?.contains(ParcelUuid(MoyoungUuids.SERVICE)) == true || uuids?.contains(ParcelUuid(CrpUuids.SERVICE)) == true
             val entry = ScanEntry(result.device.address, name, result.rssi, moyoung)
             val list = _scanResults.value.filterNot { it.address == entry.address } + entry
             _scanResults.value = list.sortedWith(
@@ -246,7 +259,8 @@ class MoyoungClient(
         _link.value = null
         detected = ProtocolVersion.UNKNOWN
         mtu = 23
-        synchronized(assembler) { assembler.reset() }
+        _family.value = null
+        synchronized(assemblerLock) { assembler.reset() }
         log.info("connecting to $address")
 
         try {
@@ -282,16 +296,36 @@ class MoyoungClient(
                 log.warn("MTU request failed (${e.message}); staying at $mtu")
             }
 
-            val svc = g.getService(MoyoungUuids.SERVICE)
-                ?: throw BandException("Moyoung service 0xFEEA not found. Is this the right device?")
-            dataOut = svc.getCharacteristic(MoyoungUuids.CHAR_DATA_OUT)
-                ?: throw BandException("Data-out characteristic 0xFEE2 missing")
-            val dataIn = svc.getCharacteristic(MoyoungUuids.CHAR_DATA_IN)
-                ?: throw BandException("Data-in characteristic 0xFEE3 missing")
+            val classic = g.getService(MoyoungUuids.SERVICE)
+            val crp = g.getService(CrpUuids.SERVICE)
+            val fam = when {
+                classic != null -> BandFamily.MOYOUNG
+                crp != null -> BandFamily.CRP
+                else -> throw BandException("Neither Moyoung service 0xFEEA nor CRP service 0xFDDA found. Is this the right device?")
+            }
+            _family.value = fam
+            log.info("protocol family: $fam (" + if (fam == BandFamily.CRP) "service FDDA, FD DA frames)" else "service FEEA, FE EA frames)")
+            synchronized(assemblerLock) {
+                assembler = if (fam == BandFamily.CRP) FrameAssembler(lengthOf = CrpProtocol::frameLength) else FrameAssembler()
+            }
+            val dataIn: BluetoothGattCharacteristic
+            val stepsChar: BluetoothGattCharacteristic?
+            if (fam == BandFamily.CRP) {
+                // FDD5/FDD6 are OTA/recording: never touched.
+                dataOut = crp!!.getCharacteristic(CrpUuids.CHAR_WRITE) ?: throw BandException("CRP write characteristic 0xFDD2 missing")
+                dataIn = crp.getCharacteristic(CrpUuids.CHAR_REPLY) ?: throw BandException("CRP reply characteristic 0xFDD3 missing")
+                stepsChar = crp.getCharacteristic(CrpUuids.CHAR_STEPS)
+            } else {
+                dataOut = classic!!.getCharacteristic(MoyoungUuids.CHAR_DATA_OUT)
+                    ?: throw BandException("Data-out characteristic 0xFEE2 missing")
+                dataIn = classic.getCharacteristic(MoyoungUuids.CHAR_DATA_IN)
+                    ?: throw BandException("Data-in characteristic 0xFEE3 missing")
+                stepsChar = classic.getCharacteristic(MoyoungUuids.CHAR_STEPS)
+            }
 
             _state.value = ConnState.Setup("enabling notifications")
             enableNotifications(dataIn, required = true)
-            svc.getCharacteristic(MoyoungUuids.CHAR_STEPS)?.let { enableNotifications(it, required = false) }
+            stepsChar?.let { enableNotifications(it, required = false) }
             g.getService(MoyoungUuids.SERVICE_BATTERY)?.getCharacteristic(MoyoungUuids.CHAR_BATTERY_LEVEL)
                 ?.let { enableNotifications(it, required = false) }
             g.getService(MoyoungUuids.SERVICE_HEART_RATE)?.getCharacteristic(MoyoungUuids.CHAR_HEART_RATE_MEASUREMENT)
@@ -299,8 +333,10 @@ class MoyoungClient(
 
             _state.value = ConnState.Setup("reading device info")
             val info = readDeviceInfo()
-            detected = MoyoungProtocol.detectVersion(info.manufacturer)
-            log.info("manufacturer='${info.manufacturer}' -> detected protocol $detected")
+            if (fam == BandFamily.MOYOUNG) {
+                detected = MoyoungProtocol.detectVersion(info.manufacturer)
+                log.info("manufacturer='${info.manufacturer}' -> detected protocol $detected")
+            }
             refreshLink(address)
             _state.value = ConnState.Ready
             log.info("ready: ${_link.value}")
@@ -363,7 +399,12 @@ class MoyoungClient(
         }
 
     val chunkSize: Int
-        get() = if (force20ByteChunks || effectiveVersion == ProtocolVersion.V1) 20 else (mtu - 3).coerceAtLeast(20)
+        get() = when {
+            force20ByteChunks -> 20
+            _family.value == BandFamily.CRP -> (mtu - 3).coerceAtLeast(20)
+            effectiveVersion == ProtocolVersion.V1 -> 20
+            else -> (mtu - 3).coerceAtLeast(20)
+        }
 
     private fun refreshLink(address: String? = _link.value?.address) {
         if (address == null) return
@@ -372,6 +413,7 @@ class MoyoungClient(
             address = address,
             mtu = mtu,
             chunkSize = chunkSize,
+            family = _family.value ?: BandFamily.MOYOUNG,
             detected = detected,
             effective = effectiveVersion,
             writeType = if (out == null) "-" else if (out.properties and BluetoothGattCharacteristic.PROPERTY_WRITE != 0) "write-with-response" else "write-without-response",
@@ -387,8 +429,17 @@ class MoyoungClient(
     suspend fun send(command: Command, response: ResponseSpec?, attempts: Int = 1): Frame? = commandMutex.withLock {
         val out = dataOut
         if (!isReady || out == null) throw BandException("Not connected")
-        val version = effectiveVersion
-        val frame = MoyoungProtocol.encodeFrame(command, version)
+        val fam = _family.value ?: throw BandException("Not connected")
+        if (command.family != fam) {
+            throw BandException("${command.cmdLabel} (${command.label}) is a ${command.family} command; this band speaks $fam. Not sent.")
+        }
+        val frame = try {
+            if (fam == BandFamily.CRP) CrpProtocol.encodeFrame(command) else MoyoungProtocol.encodeFrame(command, effectiveVersion)
+        } catch (e: ProtocolException) {
+            log.error("refused: ${e.message}")
+            throw BandException(e.message ?: "refused")
+        }
+        val version = if (fam == BandFamily.CRP) "CRP" else effectiveVersion.toString()
         val chunks = MoyoungProtocol.chunk(frame, chunkSize)
         for (attempt in 1..attempts) {
             val waiter = response?.let { ResponseWaiter(it.matcher, CompletableDeferred()) }
@@ -407,13 +458,13 @@ class MoyoungClient(
                     log.info("no response frame to ${command.label} within ${response.timeoutMs} ms (ok for a set command)")
                     return@withLock null
                 }
-                log.warn("TIMEOUT: no response to ${MoyoungCmd.label(command.cmd)} ${command.label} after ${response.timeoutMs} ms (attempt $attempt/$attempts)")
+                log.warn("TIMEOUT: no response to ${command.cmdLabel} ${command.label} after ${response.timeoutMs} ms (attempt $attempt/$attempts)")
             } finally {
                 if (responseWaiter === waiter) responseWaiter = null
             }
         }
         throw BandTimeoutException(
-            "No response to ${MoyoungCmd.label(command.cmd)} (${command.label}) after $attempts attempt(s) × ${response?.timeoutMs} ms",
+            "No response to ${command.cmdLabel} (${command.label}) after $attempts attempt(s) × ${response?.timeoutMs} ms",
         )
     }
 
@@ -536,15 +587,16 @@ class MoyoungClient(
 
     private fun onNotify(uuid: UUID, value: ByteArray) {
         when (uuid) {
-            MoyoungUuids.CHAR_DATA_IN -> {
+            MoyoungUuids.CHAR_DATA_IN, CrpUuids.CHAR_REPLY -> {
                 log.rxFragment(value)
-                val events = synchronized(assembler) { assembler.push(value) }
+                val crp = uuid == CrpUuids.CHAR_REPLY
+                val events = synchronized(assemblerLock) { assembler.push(value) }
                 for (ev in events) when (ev) {
                     is FrameAssembler.Event.Dropped -> log.warn("dropped ${ev.bytes.size} bytes: ${ev.reason}: ${ev.bytes.toHex()}")
                     is FrameAssembler.Event.Complete -> {
                         log.rxFrame(ev.bytes)
                         val frame = try {
-                            MoyoungProtocol.decodeFrame(ev.bytes)
+                            if (crp) CrpProtocol.decodeFrame(ev.bytes) else MoyoungProtocol.decodeFrame(ev.bytes)
                         } catch (e: ProtocolException) {
                             log.error("bad frame: ${e.message}")
                             null
@@ -565,6 +617,7 @@ class MoyoungClient(
                 log.gatt("notify FEE1 steps", value)
                 runCatching { MoyoungProtocol.decodeSteps(value) }.onSuccess { _steps.tryEmit(it) }
             }
+            CrpUuids.CHAR_STEPS -> log.gatt("notify FDD1 steps (CRP)", value)
             else -> log.gatt("notify ${uuid.short()}", value)
         }
     }
@@ -572,7 +625,7 @@ class MoyoungClient(
     private fun dispatch(frame: Frame) {
         val w = responseWaiter
         val consumed = w != null && w.matcher(frame) && w.deferred.complete(frame)
-        if (!consumed) log.info("unsolicited frame ${MoyoungCmd.label(frame.cmd)} payload ${frame.payload.toHex()}")
+        if (!consumed) log.info("unsolicited frame ${frame.label} payload ${frame.payload.toHex()}")
         _incoming.tryEmit(Incoming(frame, consumed))
     }
 

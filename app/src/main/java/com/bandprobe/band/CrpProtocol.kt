@@ -1,0 +1,251 @@
+package com.bandprobe.band
+
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
+import java.time.LocalDateTime
+import java.time.ZoneOffset
+import java.util.UUID
+
+/*
+ * CRP ("crrepa" / CRPsmart) protocol: Moyoung's newer SDK, used by bands/rings that expose the
+ * proprietary GATT service 0xFDDA instead of the classic 0xFEEA. The LC116 is one of them
+ * (connect log 2026-12-11: services 1800, 1801, 180D, 180F, 180A, FDDA; no FEEA).
+ *
+ * Gadgetbridge has NO support for this family. Everything here is ported from PulseLoopAndroid
+ * (github.com/foureight84/PulseLoopAndroid, CC BY 4.0), files ring/CRPProtocol.kt and
+ * ring/CRPDecoder.kt, which port the vendor "Da Rings" app and are confirmed against captures
+ * from CRP-firmware Colmi R11 / R100 rings. Not yet confirmed on the LC116 itself.
+ *
+ * GATT: write -> FDD2 (write without response); notify FDD3 (framed replies), FDD1 (steps
+ * push), FDD6 (OTA/recording, unused here). FDD5 is OTA: never written.
+ *
+ * Frame: FD DA 1x <len> <group> <cmd> <payload...>, len = total bytes incl. the 6-byte header,
+ * 9th length bit in bit 0 of byte 2. Replies use the same header and come back on the same
+ * group/cmd.
+ *
+ * SAFETY: only the (group, cmd) pairs in [CrpCmd.ALLOWED] can be encoded. Group 3 also holds
+ * factory reset (3/0), shutdown (3/1) and restart (3/14); those are named for the log only and
+ * [CrpProtocol.encodeFrame] refuses them.
+ */
+
+object CrpUuids {
+    private fun short(hex: String): UUID = UUID.fromString("0000$hex-0000-1000-8000-00805f9b34fb")
+    val SERVICE: UUID = short("fdda")
+    val CHAR_STEPS: UUID = short("fdd1")
+    val CHAR_WRITE: UUID = short("fdd2")
+    val CHAR_REPLY: UUID = short("fdd3")
+}
+
+object CrpCmd {
+    const val GROUP_DEVICE = 1
+    const val GROUP_HISTORY = 2
+    const val GROUP_SYSTEM = 3
+    const val GROUP_ACTION = 9
+
+    const val SET_TIME = 1                 // 1/1   [epochLE(4), 8]
+    const val MEASURE_HR = 9               // 1/9   [1 start | 0 stop] -> 1/9 [bpm]
+    const val QUERY_TIMING_HR_STATE = 6    // 2/6   -> interval minutes (0 = off)
+    const val QUERY_SLEEP = 14             // 2/14  [day] -> [day, (stage, h, m)*]
+    const val QUERY_TIMING_HR = 15         // 2/15  [day, frameIndex] -> [day, frame, 144 x bpm]
+    const val QUERY_SUPPORT_SPO2 = 37      // 2/37  -> 0 none, 1 sleep, 2 timing
+    const val QUERY_FIRMWARE = 3           // 3/3   -> UTF-8 string
+    const val QUERY_BATTERY = 6            // 3/6   -> battery
+    const val WEAR_STATE = 7               // 3/7   pushed by the band: [0 off wrist | >0 worn]
+    const val FIND_DEVICE = 2              // 9/2   [1 | 0]
+
+    /** The only (group, cmd) pairs this app will ever encode. */
+    val ALLOWED: Set<Pair<Int, Int>> = setOf(
+        GROUP_DEVICE to SET_TIME,
+        GROUP_DEVICE to MEASURE_HR,
+        GROUP_HISTORY to QUERY_TIMING_HR_STATE,
+        GROUP_HISTORY to QUERY_SLEEP,
+        GROUP_HISTORY to QUERY_TIMING_HR,
+        GROUP_HISTORY to QUERY_SUPPORT_SPO2,
+        GROUP_SYSTEM to QUERY_FIRMWARE,
+        GROUP_SYSTEM to QUERY_BATTERY,
+        GROUP_ACTION to FIND_DEVICE,
+    )
+
+    private val names = mapOf(
+        (1 to 0) to "SET_USER_INFO", (1 to 1) to "SET_TIME", (1 to 6) to "TIMING_HR", (1 to 7) to "TIMING_HRV",
+        (1 to 8) to "TIMING_SPO2", (1 to 9) to "MEASURE_HR", (1 to 10) to "MEASURE_HRV", (1 to 11) to "MEASURE_SPO2",
+        (1 to 13) to "TIMING_TEMP", (1 to 14) to "MEASURE_STRESS", (1 to 32) to "MEASURE_TEMP", (1 to 39) to "TIMING_STRESS",
+        (2 to 6) to "Q_TIMING_HR_STATE", (2 to 7) to "Q_TIMING_HRV_STATE", (2 to 8) to "Q_TIMING_SPO2_STATE",
+        (2 to 14) to "Q_SLEEP", (2 to 15) to "Q_TIMING_HR", (2 to 16) to "Q_TIMING_HRV", (2 to 17) to "Q_TIMING_SPO2",
+        (2 to 21) to "Q_TIMING_TEMP_STATE", (2 to 22) to "Q_TEMP_HISTORY", (2 to 37) to "Q_SUPPORT_SPO2",
+        (2 to 45) to "Q_TIMING_STRESS_STATE", (2 to 47) to "Q_TIMING_STRESS", (2 to 48) to "Q_SLEEP_STATE",
+        (3 to 0) to "FACTORY_RESET(!)", (3 to 1) to "SHUTDOWN(!)", (3 to 3) to "Q_FIRMWARE", (3 to 4) to "Q_FW_HASH",
+        (3 to 6) to "Q_BATTERY", (3 to 7) to "WEAR_STATE", (3 to 14) to "RESTART(!)",
+        (7 to 0) to "GOMORE", (7 to 1) to "GOMORE", (7 to 13) to "GOMORE",
+        (9 to 2) to "FIND_DEVICE",
+    )
+
+    fun name(group: Int, cmd: Int): String = names[group to cmd] ?: "?"
+    fun label(group: Int, cmd: Int): String = "%d/%d %s".format(group, cmd, name(group, cmd))
+}
+
+object CrpProtocol {
+    const val HEADER_SIZE = 6
+    private const val H0 = 0xFD
+    private const val H1 = 0xDA
+
+    /** Build `FD DA 1x len group cmd payload`. Refuses anything outside [CrpCmd.ALLOWED]. */
+    fun encodeFrame(command: Command): ByteArray {
+        val group = command.group
+        if (group < 0) throw ProtocolException("not a CRP command: ${command.label}")
+        if ((group to command.cmd) !in CrpCmd.ALLOWED) {
+            throw ProtocolException("refusing to send CRP ${CrpCmd.label(group, command.cmd)}: not on the safe list")
+        }
+        return rawFrame(group, command.cmd, command.payload)
+    }
+
+    /** Framing without the safety check; used by tests and decoders only. */
+    internal fun rawFrame(group: Int, cmd: Int, payload: ByteArray): ByteArray {
+        val len = payload.size + HEADER_SIZE
+        if (len > 0x1FF) throw ProtocolException("CRP frame of $len bytes too long")
+        val out = ByteArray(len)
+        out[0] = H0.toByte()
+        out[1] = H1.toByte()
+        out[2] = (0x10 or ((len shr 8) and 1)).toByte()
+        out[3] = (len and 0xFF).toByte()
+        out[4] = group.toByte()
+        out[5] = cmd.toByte()
+        payload.copyInto(out, HEADER_SIZE)
+        return out
+    }
+
+    /** Total frame length from a header, or -1 if [b] doesn't start a CRP frame. */
+    fun frameLength(b: ByteArray): Int {
+        if (b.size < 4 || (b[0].toInt() and 0xFF) != H0 || (b[1].toInt() and 0xFF) != H1) return -1
+        val b2 = b[2].toInt() and 0xFF
+        if (b2 and 0xFE != 0x10) return -1
+        val len = ((b2 and 1) shl 8) or (b[3].toInt() and 0xFF)
+        return if (len < HEADER_SIZE) -1 else len
+    }
+
+    fun decodeFrame(bytes: ByteArray): Frame {
+        val len = frameLength(bytes)
+        if (len < 0) throw ProtocolException("invalid CRP header: ${bytes.toHex()}")
+        if (len != bytes.size) throw ProtocolException("CRP size field says $len, got ${bytes.size} bytes")
+        return Frame(bytes[5].toInt() and 0xFF, bytes.copyOfRange(HEADER_SIZE, bytes.size), group = bytes[4].toInt() and 0xFF)
+    }
+
+    // ------------------------------------------------------------------ commands
+
+    /** Same GMT+8 quirk as classic Moyoung, but the epoch is little-endian here. */
+    fun setTime(local: LocalDateTime): Command {
+        val t = local.toEpochSecond(ZoneOffset.ofHours(8))
+        val p = byteArrayOf(t.toByte(), (t shr 8).toByte(), (t shr 16).toByte(), (t shr 24).toByte(), 8)
+        return Command(CrpCmd.SET_TIME, p, "SET_TIME $local", CrpCmd.GROUP_DEVICE)
+    }
+
+    fun findDevice(enable: Boolean) =
+        Command(CrpCmd.FIND_DEVICE, byteArrayOf(if (enable) 1 else 0), if (enable) "FIND on" else "FIND off", CrpCmd.GROUP_ACTION)
+
+    fun measureHeartRate(start: Boolean) =
+        Command(CrpCmd.MEASURE_HR, byteArrayOf(if (start) 1 else 0), if (start) "HR_START" else "HR_STOP", CrpCmd.GROUP_DEVICE)
+
+    fun queryFirmware() = Command(CrpCmd.QUERY_FIRMWARE, ByteArray(0), "FIRMWARE?", CrpCmd.GROUP_SYSTEM)
+    fun queryBattery() = Command(CrpCmd.QUERY_BATTERY, ByteArray(0), "BATTERY?", CrpCmd.GROUP_SYSTEM)
+
+    fun querySleep(day: Int): Command {
+        require(day in 0..14) { "day must be 0..14" }
+        return Command(CrpCmd.QUERY_SLEEP, byteArrayOf(day.toByte()), "SLEEP day $day", CrpCmd.GROUP_HISTORY)
+    }
+
+    fun queryTimingHrState() = Command(CrpCmd.QUERY_TIMING_HR_STATE, ByteArray(0), "HR monitor interval?", CrpCmd.GROUP_HISTORY)
+    fun querySupportSpO2() = Command(CrpCmd.QUERY_SUPPORT_SPO2, ByteArray(0), "SpO2 support?", CrpCmd.GROUP_HISTORY)
+    fun queryTimingHr(day: Int, frameIndex: Int) = Command(
+        CrpCmd.QUERY_TIMING_HR, byteArrayOf(day.toByte(), frameIndex.toByte()), "HR timeline day $day frame $frameIndex", CrpCmd.GROUP_HISTORY,
+    )
+
+    /** Reply matcher: same group/cmd; for day-indexed queries the first payload byte echoes the day. */
+    fun matches(reply: Frame, request: Command): Boolean {
+        if (reply.group != request.group || reply.cmd != request.cmd) return false
+        val dayIndexed = request.group == CrpCmd.GROUP_HISTORY &&
+            (request.cmd == CrpCmd.QUERY_SLEEP || request.cmd == CrpCmd.QUERY_TIMING_HR)
+        return !dayIndexed || (reply.payload.isNotEmpty() && reply.payload[0] == request.payload[0])
+    }
+
+    // ------------------------------------------------------------------ decoders
+
+    /** 1/9 result; PulseLoop/vendor accept 40..200, other values (0, 0xFF) mean "no reading". */
+    fun decodeHeartRate(f: Frame): Int? {
+        if (f.group != CrpCmd.GROUP_DEVICE || f.cmd != CrpCmd.MEASURE_HR || f.payload.isEmpty()) return null
+        val v = f.payload[0].toInt() and 0xFF
+        return if (v in 40..200) v else null
+    }
+
+    /** 3/7 push: false = band not on the wrist (spot measurements then return nothing). */
+    fun decodeWearState(f: Frame): Boolean? =
+        if (f.group == CrpCmd.GROUP_SYSTEM && f.cmd == CrpCmd.WEAR_STATE && f.payload.isNotEmpty()) (f.payload[0].toInt() and 0xFF) != 0 else null
+
+    /** 3/3 reply: bare UTF-8, possibly NUL-padded. */
+    fun decodeFirmware(payload: ByteArray): String {
+        val dec = Charsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+        val s = try {
+            dec.decode(ByteBuffer.wrap(payload)).toString()
+        } catch (_: CharacterCodingException) {
+            throw ProtocolException("firmware reply is not UTF-8: ${payload.toHex()}")
+        }
+        val t = s.trim { it.isWhitespace() || it == '\u0000' }
+        if (t.isEmpty() || t.any { it.isISOControl() }) throw ProtocolException("firmware reply is not text: ${payload.toHex()}")
+        return t
+    }
+
+    /**
+     * 2/14 sleep reply: [dayIndex] + N x [stage, hour, minute]. Port of PulseLoop's
+     * CRPDecoder.decodeSleep (vendor e1/j): each record is a transition; times are walked as
+     * elapsed minutes (wrapping midnight) from the first record. Dating: the band's "today"
+     * turns over at 20:00; wake day = bandToday - dayIndex; the first record is placed on the
+     * evening before when the night crosses midnight or starts at/after 20:00.
+     * Records with impossible times or > 24 h gaps are skipped, like the vendor.
+     */
+    fun parseSleep(payload: ByteArray, now: LocalDateTime): Pair<Int, List<SleepEntry>> {
+        if (payload.isEmpty() || payload.size % 3 != 1) {
+            throw ProtocolException("sleep payload must be 1 + 3n bytes, got ${payload.size}")
+        }
+        val day = payload[0].toInt() and 0xFF
+        if (day > 14) throw ProtocolException("sleep day index $day out of range")
+        data class Rec(val elapsed: Int, val stage: Int)
+        val recs = mutableListOf<Rec>()
+        var firstMin = -1
+        var lastMin = 0
+        var elapsed = 0
+        var prevH = 0
+        var prevM = 0
+        for (k in 0 until (payload.size - 1) / 3) {
+            val o = 1 + 3 * k
+            val stage = payload[o].toInt() and 0xFF
+            val h = payload[o + 1].toInt() and 0xFF
+            val m = payload[o + 2].toInt() and 0xFF
+            if (h > 23 || m > 59) continue
+            if (recs.isEmpty()) {
+                firstMin = h * 60 + m
+                lastMin = firstMin
+                recs += Rec(0, stage)
+            } else {
+                val wrappedH = if (prevH > h) h + 24 else h
+                val dur = (wrappedH - prevH) * 60 + m - prevM
+                if (dur < 0 || dur > 24 * 60) continue
+                elapsed += dur
+                lastMin = h * 60 + m
+                recs += Rec(elapsed, stage)
+            }
+            prevH = h
+            prevM = m
+        }
+        if (recs.isEmpty()) return day to emptyList()
+        val bandToday = if (now.hour >= 20) now.toLocalDate().plusDays(1) else now.toLocalDate()
+        val wakeDay = bandToday.minusDays(day.toLong())
+        val eveningBefore = firstMin > lastMin || firstMin >= 20 * 60
+        val anchor = wakeDay.atStartOfDay().plusMinutes((if (eveningBefore) firstMin - 1440 else firstMin).toLong())
+        return day to recs.map { SleepEntry(SleepStage.of(it.stage), it.stage, anchor.plusMinutes(it.elapsed.toLong())) }
+    }
+
+    /** PulseLoop skips sleep queries within 5 minutes of the 20:00 turnover (wrong-day risk). */
+    fun nearSleepRollover(now: LocalDateTime): Boolean = kotlin.math.abs(now.hour * 60 + now.minute - 20 * 60) < 5
+}

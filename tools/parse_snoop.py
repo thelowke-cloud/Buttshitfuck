@@ -3,10 +3,15 @@
 Print the Moyoung frames in an Android Bluetooth HCI snoop log.
 
 Reads a btsnoop file (or an Android bug report .zip that contains one), finds the ATT
-writes and notifications on the Moyoung data characteristics (0xFEE2 out, 0xFEE3 in),
-reassembles them into frames and prints:
+writes and notifications on the band's data characteristics, reassembles them into frames
+and prints:
 
     time  dir  handle  cmd  name  payload
+
+Both Moyoung families are understood:
+    classic  service FEEA, write FEE2, notify FEE3, frames  FE EA <ver|hi> <len> <cmd> ...
+    CRP      service FDDA, write FDD2, notify FDD3, frames  FD DA 1x <len> <group> <cmd> ...
+The LC116 is CRP.
 
 so we can see exactly what Da Halo sends to the band.
 
@@ -18,7 +23,7 @@ Usage:
 
 Handles are found from GATT discovery in the capture if it is there (Android caches the
 GATT database, so it often is not); otherwise from the traffic itself: the handle whose
-writes start with FE EA is data-out, the one whose notifications start with FE EA is data-in.
+writes start with FE EA / FD DA is data-out, the one whose notifications do is data-in.
 
 Standard library only. Python 3.8+.
 """
@@ -57,7 +62,26 @@ CMD_NAMES = {
     0xB9: "ADVANCED", 0xBB: "ADVANCED_CMD",
 }
 
-UUID_NAMES = {0xFEE1: "steps", 0xFEE2: "data-out", 0xFEE3: "data-in", 0x2A19: "battery", 0x2A37: "heart-rate"}
+# CRP (group, cmd) names, from PulseLoopAndroid CRPProtocol.kt (CC BY 4.0). Display only.
+CRP_NAMES = {
+    (1, 0): "SET_USER_INFO", (1, 1): "SET_TIME", (1, 6): "TIMING_HR", (1, 7): "TIMING_HRV", (1, 8): "TIMING_SPO2",
+    (1, 9): "MEASURE_HR", (1, 10): "MEASURE_HRV", (1, 11): "MEASURE_SPO2", (1, 13): "TIMING_TEMP",
+    (1, 14): "MEASURE_STRESS", (1, 32): "MEASURE_TEMP", (1, 39): "TIMING_STRESS",
+    (2, 6): "Q_TIMING_HR_STATE", (2, 7): "Q_TIMING_HRV_STATE", (2, 8): "Q_TIMING_SPO2_STATE", (2, 14): "Q_SLEEP",
+    (2, 15): "Q_TIMING_HR", (2, 16): "Q_TIMING_HRV", (2, 17): "Q_TIMING_SPO2", (2, 21): "Q_TIMING_TEMP_STATE",
+    (2, 22): "Q_TEMP_HISTORY", (2, 37): "Q_SUPPORT_SPO2", (2, 45): "Q_TIMING_STRESS_STATE",
+    (2, 47): "Q_TIMING_STRESS", (2, 48): "Q_SLEEP_STATE",
+    (3, 0): "FACTORY_RESET(!)", (3, 1): "SHUTDOWN(!)", (3, 3): "Q_FIRMWARE", (3, 4): "Q_FW_HASH",
+    (3, 6): "Q_BATTERY", (3, 7): "WEAR_STATE", (3, 14): "RESTART(!)",
+    (9, 2): "FIND_DEVICE",
+}
+
+OUT_UUIDS = (0xFEE2, 0xFDD2)
+IN_UUIDS = (0xFEE3, 0xFDD3)
+
+UUID_NAMES = {0xFEE1: "steps", 0xFEE2: "data-out", 0xFEE3: "data-in", 0x2A19: "battery", 0x2A37: "heart-rate",
+              0xFDD1: "crp-steps", 0xFDD2: "crp-write", 0xFDD3: "crp-reply", 0xFDD4: "crp-FDD4",
+              0xFDD5: "crp-OTA(!)", 0xFDD6: "crp-FDD6"}
 
 ATT_OPS = {
     0x0A: "READ_REQ", 0x0B: "READ_RSP", 0x12: "WRITE_REQ", 0x13: "WRITE_RSP", 0x52: "WRITE_CMD",
@@ -150,7 +174,16 @@ def att_packets(records):
 # Moyoung frame reassembly (same rules as FrameAssembler in the app)
 # ------------------------------------------------------------------------------------------
 
+def is_header(b):
+    return len(b) >= 2 and ((b[0] == 0xFE and b[1] == 0xEA) or (b[0] == 0xFD and b[1] == 0xDA))
+
+
 def frame_length(b):
+    if len(b) >= 4 and b[0] == 0xFD and b[1] == 0xDA:  # CRP
+        if b[2] & 0xFE != 0x10:
+            return -1
+        n = ((b[2] & 1) << 8) | b[3]
+        return n if n >= 6 else -1
     if len(b) < 4 or b[0] != 0xFE or b[1] != 0xEA:
         return -1
     if b[2] == 16:
@@ -176,7 +209,7 @@ class Assembler:
             if not self.buf:
                 n = frame_length(data)
                 if n < 0:
-                    out.append(("drop", "no FE EA header", data))
+                    out.append(("drop", "no FE EA / FD DA header", data))
                     return out
                 self.expected = n
             elif frame_length(data) > 0:
@@ -193,6 +226,10 @@ class Assembler:
 
 
 def describe_frame(fr):
+    if fr[0] == 0xFD:
+        group, cmd = fr[4], fr[5]
+        name = CRP_NAMES.get((group, cmd), "?")
+        return "%d/%-3d %-22s %s  [CRP]" % (group, cmd, name, hexs(fr[6:]) or "(empty)")
     cmd = fr[4]
     payload = fr[5:]
     style = "V1" if fr[2] == 16 else "V2"
@@ -210,8 +247,8 @@ def parse_handle(s):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("capture", help="btsnoop_hci.log or bug report .zip")
-    ap.add_argument("--out-handle", help="ATT handle of data-out (FEE2), e.g. 0x0010")
-    ap.add_argument("--in-handle", help="ATT handle of data-in (FEE3), e.g. 0x0012")
+    ap.add_argument("--out-handle", help="ATT handle of data-out (FEE2 / FDD2), e.g. 0x0010")
+    ap.add_argument("--in-handle", help="ATT handle of data-in (FEE3 / FDD3), e.g. 0x0012")
     ap.add_argument("--all", action="store_true", help="also print every ATT write/notify/read on any handle")
     args = ap.parse_args()
 
@@ -233,16 +270,16 @@ def main():
     out_h = parse_handle(args.out_handle)
     in_h = parse_handle(args.in_handle)
     for h, u in handle_uuid.items():
-        if u == 0xFEE2 and out_h is None:
+        if u in OUT_UUIDS and out_h is None:
             out_h = h
-        if u == 0xFEE3 and in_h is None:
+        if u in IN_UUIDS and in_h is None:
             in_h = h
 
     # 2) Heuristic from traffic.
     if out_h is None or in_h is None:
         writes, notifies = defaultdict(int), defaultdict(int)
         for _t, received, _c, pdu in pdus:
-            if len(pdu) >= 5 and pdu[3] == 0xFE and pdu[4] == 0xEA:
+            if len(pdu) >= 5 and is_header(pdu[3:5]):
                 h = struct.unpack("<H", pdu[1:3])[0]
                 if not received and pdu[0] in (0x12, 0x52):
                     writes[h] += 1
@@ -257,7 +294,7 @@ def main():
     print("# data-out handle: %s, data-in handle: %s (from %s)" % (
         "0x%04X" % out_h if out_h is not None else "?", "0x%04X" % in_h if in_h is not None else "?", src))
     if out_h is None and in_h is None:
-        print("# No FE EA frames found. Use --all to look at the raw ATT traffic.")
+        print("# No FE EA / FD DA frames found. Use --all to look at the raw ATT traffic.")
 
     asm = {"TX": Assembler(), "RX": Assembler()}
     for t, received, conn, pdu in pdus:
@@ -273,6 +310,8 @@ def main():
             print("%s  %s  ATT %-9s h=0x%04X %-10s %s" % (
                 ts, "RX" if received else "TX", ATT_OPS[op], h or 0, name, hexs(value)))
 
+        if not received and op in (0x12, 0x52) and UUID_NAMES.get(handle_uuid.get(h, 0)) == "crp-OTA(!)":
+            print("%s  TX  h=0x%04X  !! write to OTA characteristic FDD5: %s" % (ts, h, hexs(value)))
         if not received and op in (0x12, 0x52) and h == out_h:
             direction = "TX"
         elif received and op in (0x1B, 0x1D) and h == in_h:

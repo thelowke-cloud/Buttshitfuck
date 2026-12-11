@@ -36,7 +36,8 @@ data class SleepBlock(val stage: SleepStage, val start: LocalDateTime, val end: 
 }
 
 data class SleepSession(
-    val source: SleepRequest,
+    /** Which request the data came from, e.g. "today (0x32)" or "CRP day 0". */
+    val source: String,
     val start: LocalDateTime,
     val end: LocalDateTime,
     val blocks: List<SleepBlock>,
@@ -88,7 +89,7 @@ object MoyoungSleep {
     }
 
     /** Turn the transitions of one request into a session, or null if there is no sleep data. */
-    fun buildSession(entries: List<SleepEntry>, request: SleepRequest): SleepSession? {
+    fun buildSession(entries: List<SleepEntry>, source: String): SleepSession? {
         if (entries.isEmpty()) return null
         val warnings = mutableListOf<String>()
         val unknown = entries.filter { it.stage == SleepStage.UNKNOWN }.map { it.rawStage }.distinct()
@@ -103,7 +104,7 @@ object MoyoungSleep {
         val last = sorted.last()
         val openEnded = last.stage != SleepStage.AWAKE
         if (openEnded) warnings += "last entry is ${last.stage.label}, not awake: end time unknown, last stage not counted"
-        return SleepSession(request, sorted.first().time, last.time, blocks, openEnded, warnings)
+        return SleepSession(source, sorted.first().time, last.time, blocks, openEnded, warnings)
     }
 
     /** Session that ends latest: "last night" for the timeline. */
