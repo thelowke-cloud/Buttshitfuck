@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -154,6 +155,19 @@ private fun HeartCard(vm: ProbeViewModel, goTo: (Tab) -> Unit) {
                 Stat("Avg", "${stats.avg}")
                 Stat("High", "${stats.max}")
             }
+        }
+        val settings by vm.health.settings.collectAsState()
+        val liveStatus by vm.health.liveStatus.collectAsState()
+        val series by vm.health.liveSeries.collectAsState()
+        Toggle("Live heart rate, every second", settings.liveHr) { on -> vm.health.updateSettings { it.copy(liveHr = on) } }
+        if (settings.liveHr) {
+            if (liveStatus == null && series.size >= 2) Sparkline(series, Modifier.fillMaxWidth().height(40.dp))
+            Text(
+                liveStatus?.replaceFirstChar { it.uppercase() }
+                    ?: "Uses the band's battery a lot faster. Pauses ${"%02d".format(HealthSettings.LIVE_PAUSE_FROM)}:00–${"%02d".format(HealthSettings.LIVE_PAUSE_UNTIL)}:00 for sleep tracking and at ${HealthSettings.LIVE_MIN_BATTERY} % battery.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
         val hr = today.hr
         if (hr != null) HrDayChart(hr)

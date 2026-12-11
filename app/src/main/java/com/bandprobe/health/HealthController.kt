@@ -93,10 +93,19 @@ data class HealthSettings(
     val startOnBoot: Boolean = true,
     /** Minutes between background syncs while connected. The band's logs fill every 5 min. */
     val syncMinutes: Int = 5,
+    /** Keep the band measuring heart rate all the time (restarting 1/9 01), except at night. */
+    val liveHr: Boolean = false,
 ) {
     companion object {
         const val MOVE_MIN_STEPS = 50
         val SYNC_CHOICES = listOf(5, 10, 15, 30)
+        /** Live heart rate pauses from 22:00 to 08:00 so the band's own sleep tracking isn't disturbed. */
+        const val LIVE_PAUSE_FROM = 22
+        const val LIVE_PAUSE_UNTIL = 8
+        /** And when the band's battery is at or below this. */
+        const val LIVE_MIN_BATTERY = 20
+
+        fun livePaused(hour: Int) = hour >= LIVE_PAUSE_FROM || hour < LIVE_PAUSE_UNTIL
     }
 }
 
@@ -234,7 +243,7 @@ class HealthController(
             client.incoming.collect { inc ->
                 val f = inc.frame
                 CrpProtocol.decodeWearState(f)?.let { onWear(it) }
-                CrpProtocol.decodeHeartRate(f)?.let { onLiveBpm(it) }
+                CrpProtocol.decodeHeartRate(f)?.let { hrFinalAt = System.currentTimeMillis(); onLiveBpm(it) }
             }
         }
         scope.launch { moveReminderLoop() }
@@ -246,6 +255,71 @@ class HealthController(
     fun onConnected() {
         sync()
         startPeriodic()
+        startLive()
+    }
+
+    // ------------------------------------------------------------------ live heart rate
+
+    private var liveJob: Job? = null
+    /** When the band last sent a final 1/9 value: its measurement is over and needs a restart. */
+    @Volatile private var hrFinalAt = 0L
+
+    private val _liveStatus = MutableStateFlow<String?>(null)
+    /** Why live heart rate is paused right now, or null when it runs (or is off). */
+    val liveStatus: StateFlow<String?> = _liveStatus.asStateFlow()
+
+    private val _liveSeries = MutableStateFlow<List<Int>>(emptyList())
+    /** The last few minutes of live values, for a sparkline. */
+    val liveSeries: StateFlow<List<Int>> = _liveSeries.asStateFlow()
+
+    private fun startLive() {
+        liveJob?.cancel()
+        if (!_settings.value.liveHr) return
+        liveJob = scope.launch { liveLoop() }
+    }
+
+    /**
+     * Keeps the band's on-demand HR measurement (1/9 01, the same command as "Measure") running:
+     * the band ends each measurement with a final 1/9 value, so it is started again. Pauses at
+     * night, when the band is off the wrist or low, and while another measurement or a sync of
+     * the settings runs; sends 1/9 00 whenever it pauses or stops.
+     */
+    private suspend fun liveLoop() {
+        var running = false
+        var startedAt = 0L
+        try {
+            while (true) {
+                val now = System.currentTimeMillis()
+                val t = _today.value
+                val pause = when {
+                    !client.isReady || !isCrp -> "not connected"
+                    HealthSettings.livePaused(LocalTime.now(zone).hour) -> "paused at night (%02d:00–%02d:00) so the band can track sleep".format(HealthSettings.LIVE_PAUSE_FROM, HealthSettings.LIVE_PAUSE_UNTIL)
+                    t.worn == false -> "paused: band is off your wrist"
+                    (t.battery ?: 100) <= HealthSettings.LIVE_MIN_BATTERY && !t.charging -> "paused: band battery ${t.battery} %"
+                    t.charging -> "paused: band is charging"
+                    _measuring.value != null -> "paused during the measurement"
+                    else -> null
+                }
+                _liveStatus.value = pause
+                if (pause != null) {
+                    if (running) { runCatching { client.send(CrpProtocol.measureHeartRate(false), null) }; running = false }
+                    delay(5_000)
+                    continue
+                }
+                val ended = hrFinalAt > startedAt
+                val silent = now - startedAt > 90_000 && now - t.liveAt > 60_000
+                if (!running || ended || silent) {
+                    if (ended) delay(1_000)
+                    runCatching { client.send(CrpProtocol.measureHeartRate(true), null) }
+                    running = true
+                    startedAt = System.currentTimeMillis()
+                }
+                delay(2_000)
+            }
+        } finally {
+            _liveStatus.value = null
+            if (running && client.isReady) withContext(NonCancellable) { runCatching { client.send(CrpProtocol.measureHeartRate(false), null) } }
+        }
     }
 
     /** Quick sync every [HealthSettings.syncMinutes] while connected. Restarted when that setting changes. */
@@ -261,6 +335,7 @@ class HealthController(
 
     fun onLinkLost(userInitiated: Boolean) {
         periodicJob?.cancel()
+        liveJob?.cancel()
         measureJob?.cancel()
         _today.update { it.copy(liveBpm = null, worn = null, syncing = null) }
         if (!userInitiated && _settings.value.notifyLink) {
@@ -446,6 +521,7 @@ class HealthController(
 
     private fun onLiveBpm(bpm: Int) {
         _today.update { it.copy(liveBpm = bpm, liveAt = System.currentTimeMillis()) }
+        _liveSeries.update { (it + bpm).takeLast(300) }
         _measuring.update { m -> if (m?.metric == Metric.HR) m.copy(live = bpm) else m }
         val high = _settings.value.hrHigh
         val now = System.currentTimeMillis()
@@ -471,6 +547,8 @@ class HealthController(
         _lastResult.value = null
         measureJob = scope.launch {
             _measuring.value = MeasureState(metric, System.currentTimeMillis(), expected)
+            // The live loop sees _measuring and stops its own run; give its 1/9 00 time to go out.
+            if (liveJob?.isActive == true) delay(2_500)
             var result: Int? = null
             var offWrist = false
             try {
@@ -654,6 +732,7 @@ class HealthController(
         val s = f(old)
         _settings.value = s
         if (s.syncMinutes != old.syncMinutes && periodicJob?.isActive == true) startPeriodic()
+        if (s.liveHr != old.liveHr) { if (s.liveHr) startLive() else liveJob?.cancel() }
         prefs.edit()
             .putInt("h_step_goal", s.stepGoal)
             .putBoolean("h_notify_goal", s.notifyGoal)
@@ -663,6 +742,7 @@ class HealthController(
             .putInt("h_hr_high", s.hrHigh)
             .putInt("h_move_minutes", s.moveMinutes)
             .putInt("h_sync_minutes", s.syncMinutes)
+            .putBoolean("h_live_hr", s.liveHr)
             .putBoolean("h_auto_reconnect", s.autoReconnect)
             .putBoolean("h_background", s.background)
             .putBoolean("h_start_on_boot", s.startOnBoot)
@@ -681,6 +761,7 @@ class HealthController(
         background = prefs.getBoolean("h_background", true),
         startOnBoot = prefs.getBoolean("h_start_on_boot", true),
         syncMinutes = prefs.getInt("h_sync_minutes", 5).takeIf { it in HealthSettings.SYNC_CHOICES } ?: 5,
+        liveHr = prefs.getBoolean("h_live_hr", false),
     )
 
     fun hrDay(date: LocalDate): IntArray? = store.hrDay(date)
