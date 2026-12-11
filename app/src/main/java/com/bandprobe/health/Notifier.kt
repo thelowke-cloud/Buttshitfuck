@@ -15,8 +15,8 @@ import com.bandprobe.R
 import com.bandprobe.ui.MainActivity
 
 /**
- * Local notifications only (nothing leaves the phone). There is no background service yet, so
- * these fire only while the app's process is alive: open, or recently in the background.
+ * Local notifications only (nothing leaves the phone). They fire while the app process is alive,
+ * which the background service ([com.bandprobe.app.BandService]) keeps it.
  */
 class Notifier(context: Context) {
     private val ctx = context.applicationContext
@@ -25,6 +25,7 @@ class Notifier(context: Context) {
         GOALS("goals", "Goals", NotificationManager.IMPORTANCE_DEFAULT),
         BAND("band", "Band status", NotificationManager.IMPORTANCE_DEFAULT),
         MEASURE("measure", "Measurements", NotificationManager.IMPORTANCE_LOW),
+        SERVICE("service", "Band connection (always on)", NotificationManager.IMPORTANCE_LOW),
     }
 
     init {

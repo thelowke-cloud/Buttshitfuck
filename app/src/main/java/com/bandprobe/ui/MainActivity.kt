@@ -54,7 +54,7 @@ class MainActivity : ComponentActivity() {
                     }
                     LaunchedEffect(Unit) { if (!granted) launcher.launch(requiredPermissions()) }
                     // Reconnect to the band used last time as soon as Bluetooth is allowed.
-                    LaunchedEffect(granted) { if (granted) vm.autoConnect() }
+                    LaunchedEffect(granted) { if (granted) vm.onAppVisible() }
                     HealthApp(
                         vm = vm,
                         permissionsOk = granted,
@@ -76,6 +76,13 @@ class MainActivity : ComponentActivity() {
             // Android 8–11 needs location permission for BLE scan results.
             arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
         }
+
+    override fun onStart() {
+        super.onStart()
+        // Back in the app: reconnect if needed and make sure the background service runs.
+        // (Android only lets an app start a foreground service while it is visible.)
+        if (hasPermissions()) vm.onAppVisible()
+    }
 
     private fun hasNotificationPermission() = Build.VERSION.SDK_INT < 33 ||
         ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED

@@ -39,7 +39,7 @@ Requirements: JDK 17+ and the Android SDK (platform 36). Point Gradle at the SDK
 ```
 
 Stack: Kotlin 2.2, AGP 8.13, Gradle 8.14, Jetpack Compose (Material 3), minSdk 26,
-compile/target SDK 36. No internet permission, no analytics, no background service.
+compile/target SDK 36. No internet permission, no analytics.
 
 ## Install
 
@@ -72,8 +72,21 @@ History stays on the phone in the app's private folder (`files/health/`): `measu
 
 Notifications (local, Android 13+ asks for permission): step goal reached, band battery ≤ 20 %,
 band taken off, band disconnected, high heart rate (optional), and a move reminder that buzzes
-the band if you took fewer than 50 steps in 30–90 minutes (09–21 h, optional). **There is no
-background service yet**, so these only work while the app process is alive.
+the band if you took fewer than 50 steps in 30–90 minutes (09–21 h, optional). These work with the app closed too: see below.
+
+### Background service
+
+The Bluetooth link lives in `BandHub` (one per app process), not in a screen. When **Stay
+connected when the app is closed** is on (default), a foreground service (`BandService`, type
+`connectedDevice`) keeps the process alive and shows a permanent, silent notification with the
+band's state (battery, steps, heart rate) and **Find band** / **Disconnect** buttons. It starts
+when the band connects, when you open the app, and after a reboot (**Start after the phone
+restarts**). If Android kills it, it restarts and reconnects.
+
+**Disconnect** (notification or Lab) frees the band, e.g. for Da Halo, and nothing reconnects
+until you tap **Connect**. Out of range, the service retries with back-off up to every 5 minutes.
+**Don't let Android pause the app** asks for the battery-optimization exemption so the 15-minute
+sync and the move reminder keep their timing in Doze.
 
 ## Use
 

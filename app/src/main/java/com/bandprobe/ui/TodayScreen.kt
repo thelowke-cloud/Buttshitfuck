@@ -260,6 +260,8 @@ private fun SettingsCard(vm: ProbeViewModel, notificationsOk: Boolean, requestNo
         Toggle("Band taken off the wrist", s.notifyWear) { v -> vm.health.updateSettings { it.copy(notifyWear = v) } }
         Toggle("Band disconnected", s.notifyLink) { v -> vm.health.updateSettings { it.copy(notifyLink = v) } }
         Toggle("Reconnect automatically", s.autoReconnect) { v -> vm.health.updateSettings { it.copy(autoReconnect = v) } }
+        Toggle("Stay connected when the app is closed", s.background) { v -> vm.health.updateSettings { it.copy(background = v) } }
+        if (s.background) Toggle("Start after the phone restarts", s.startOnBoot) { v -> vm.health.updateSettings { it.copy(startOnBoot = v) } }
         Choice("Move reminder (buzzes the band, 09–21 h)", listOf(0, 30, 45, 60, 90), s.moveMinutes, { if (it == 0) "Off" else "$it min" }) { v ->
             vm.health.updateSettings { it.copy(moveMinutes = v) }
         }
@@ -267,11 +269,21 @@ private fun SettingsCard(vm: ProbeViewModel, notificationsOk: Boolean, requestNo
         Choice("High heart-rate alert", listOf(0, 110, 120, 140, 160), s.hrHigh, { if (it == 0) "Off" else "≥ $it" }) { v ->
             vm.health.updateSettings { it.copy(hrHigh = v) }
         }
-        Text(
-            "There is no background service yet, so reminders and alerts work only while the app is open or recently used.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        if (s.background) {
+            Text(
+                "A permanent notification keeps the band connected, so goals, reminders and alerts work with the app closed. " +
+                    "Its Disconnect button frees the band (e.g. for Da Halo) until you tap Connect.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            BatteryOptimizationRow()
+        } else {
+            Text(
+                "Reminders and alerts work only while the app is open.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
         HorizontalDivider()
         OutlinedButton(onClick = {
             val send = Intent(Intent.ACTION_SEND).setType("text/plain")
@@ -301,3 +313,28 @@ fun <T> Choice(label: String, options: List<T>, selected: T, text: (T) -> String
 
 /** Short weekday names in the band's order (Mon first) for alarm chips. */
 val WEEK: List<DayOfWeek> = DayOfWeek.entries
+
+/**
+ * Android may pause background apps to save battery (Doze). Ask to exempt this one so the
+ * periodic sync and the move reminder keep their timing. Bluetooth notifications from the band
+ * get through either way.
+ */
+@Composable
+private fun BatteryOptimizationRow() {
+    val ctx = LocalContext.current
+    val pm = ctx.getSystemService(android.os.PowerManager::class.java)
+    var exempt by remember { mutableStateOf(pm?.isIgnoringBatteryOptimizations(ctx.packageName) == true) }
+    androidx.lifecycle.compose.LifecycleResumeEffect(Unit) {
+        exempt = pm?.isIgnoringBatteryOptimizations(ctx.packageName) == true
+        onPauseOrDispose { }
+    }
+    if (exempt) {
+        Text("✅ Android won't pause the app for battery saving.", style = MaterialTheme.typography.bodySmall)
+    } else {
+        OutlinedButton(onClick = {
+            val i = Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, android.net.Uri.parse("package:${ctx.packageName}"))
+            runCatching { ctx.startActivity(i) }
+                .onFailure { ctx.startActivity(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+        }) { Text("Don't let Android pause the app") }
+    }
+}

@@ -68,6 +68,10 @@ data class HealthSettings(
     /** 0 = off. Buzz the band when fewer than [MOVE_MIN_STEPS] steps in this many minutes (09–21 h). */
     val moveMinutes: Int = 0,
     val autoReconnect: Boolean = true,
+    /** Keep the band connected with a foreground service when the app is closed. */
+    val background: Boolean = true,
+    /** Start that service after the phone reboots. */
+    val startOnBoot: Boolean = true,
 ) {
     companion object {
         const val MOVE_MIN_STEPS = 50
@@ -77,7 +81,7 @@ data class HealthSettings(
 /**
  * The "health app" side: keeps today's numbers, spot measurements, history and notifications.
  * Uses only commands already on [CrpCmd.ALLOWED] (all captured from Da Halo). Lives as long as
- * the ViewModel: there is no background service, so nothing runs once the app process is gone.
+ * the app process ([com.bandprobe.app.BandHub]); [com.bandprobe.app.BandService] keeps that alive.
  */
 class HealthController(
     app: Application,
@@ -137,7 +141,7 @@ class HealthController(
 
     // ------------------------------------------------------------------ connection hooks
 
-    /** Called by the ViewModel once the link is up and the key handshake is done. */
+    /** Called by the hub once the link is up and the key handshake is done. */
     fun onConnected() {
         sync()
         periodicJob?.cancel()
@@ -154,7 +158,7 @@ class HealthController(
         measureJob?.cancel()
         _today.update { it.copy(liveBpm = null, worn = null, syncing = null) }
         if (!userInitiated && _settings.value.notifyLink) {
-            notifier.post(Notifier.ID_LINK, Notifier.Channel.BAND, "Band disconnected", "Reconnecting while the app is open.")
+            notifier.post(Notifier.ID_LINK, Notifier.Channel.BAND, "Band disconnected", if (_settings.value.autoReconnect) "Out of reach or Bluetooth off. Reconnecting when it's back." else "Open the app to reconnect.")
         }
     }
 
@@ -474,6 +478,8 @@ class HealthController(
             .putInt("h_hr_high", s.hrHigh)
             .putInt("h_move_minutes", s.moveMinutes)
             .putBoolean("h_auto_reconnect", s.autoReconnect)
+            .putBoolean("h_background", s.background)
+            .putBoolean("h_start_on_boot", s.startOnBoot)
             .apply()
     }
 
@@ -486,6 +492,8 @@ class HealthController(
         hrHigh = prefs.getInt("h_hr_high", 0),
         moveMinutes = prefs.getInt("h_move_minutes", 0),
         autoReconnect = prefs.getBoolean("h_auto_reconnect", true),
+        background = prefs.getBoolean("h_background", true),
+        startOnBoot = prefs.getBoolean("h_start_on_boot", true),
     )
 
     fun hrDay(date: LocalDate): IntArray? = store.hrDay(date)

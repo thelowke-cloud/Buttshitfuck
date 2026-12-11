@@ -23,6 +23,8 @@ import com.bandprobe.band.SleepSession
 import com.bandprobe.band.toHex
 import com.bandprobe.band.MoyoungClient.ConnState
 import com.bandprobe.health.HealthController
+import com.bandprobe.app.BandHub
+import com.bandprobe.app.hub
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -60,8 +62,13 @@ enum class AlarmMode(val label: String) { LEGACY("0x11 only"), ADVANCED("0xB9 on
 
 class ProbeViewModel(app: Application) : AndroidViewModel(app) {
 
-    val log = BleLog()
-    val client = MoyoungClient(app, log, viewModelScope)
+    /** The app-wide connection, shared with the background service. */
+    val hub: BandHub = app.hub
+    val log: BleLog get() = hub.log
+    val client: MoyoungClient get() = hub.client
+
+    /** Today / Measure / Alarms tabs: history, notifications and spot measurements. */
+    val health: HealthController get() = hub.health
 
     private val _results = MutableStateFlow<Map<Action, ActionResult>>(emptyMap())
     val results: StateFlow<Map<Action, ActionResult>> = _results.asStateFlow()
@@ -78,47 +85,23 @@ class ProbeViewModel(app: Application) : AndroidViewModel(app) {
     private val _uiError = MutableStateFlow<String?>(null)
     val uiError: StateFlow<String?> = _uiError.asStateFlow()
 
-    private val prefs = app.getSharedPreferences("bandprobe", android.content.Context.MODE_PRIVATE)
-    private val _bindKey = MutableStateFlow(prefs.getString(PREF_BIND_KEY, "") ?: "")
     /** The 8-digit key Da Halo sends in 1/41 (read it from your own capture). Stored on this phone only. */
-    val bindKey: StateFlow<String> = _bindKey.asStateFlow()
+    val bindKey: StateFlow<String> get() = hub.bindKey
+    fun setBindKey(k: String) = hub.setBindKey(k)
 
-    fun setBindKey(k: String) {
-        val v = k.filter(Char::isDigit).take(8)
-        _bindKey.value = v
-        prefs.edit().putString(PREF_BIND_KEY, v).apply()
-    }
+    /** The band connected to last time; the app reconnects to it on start. */
+    val lastMac: StateFlow<String?> get() = hub.lastMac
 
     private val jobs = mutableMapOf<Action, Job>()
     private var hrJob: Job? = null
 
-    /** Today / Measure / Alarms tabs: history, notifications and spot measurements. */
-    val health = HealthController(app, client, log, viewModelScope)
-
-    private val _lastMac = MutableStateFlow(prefs.getString(PREF_LAST_MAC, null))
-    /** The band connected to last time; the app reconnects to it on start. */
-    val lastMac: StateFlow<String?> = _lastMac.asStateFlow()
-
-    private var userDisconnected = false
-    private var autoConnectTried = false
-    private var reconnectJob: Job? = null
-
     init {
-        // Link dropped by the band (out of range, Bluetooth toggled): tell the health side and
-        // keep retrying while the app is alive, unless the user pressed Disconnect.
+        // Handshake run by the hub on (re)connect, shown on the Lab's handshake card.
         viewModelScope.launch {
-            var wasReady = false
-            client.state.collect { st ->
-                if (st == ConnState.Ready) {
-                    wasReady = true
-                } else if (wasReady && (st is ConnState.Disconnected || st is ConnState.Failed)) {
-                    wasReady = false
-                    val reason = (st as? ConnState.Disconnected)?.reason
-                    val user = userDisconnected || reason == "user" || reason == "app closed" || reason == "reconnect"
-                    health.onLinkLost(user)
-                    if (!user) scheduleReconnect()
-                }
-            }
+            hub.handshake.collect { h -> if (h != null) set(Action.HANDSHAKE, h.ok, h.text, h.running) }
+        }
+        viewModelScope.launch {
+            hub.connectError.collect { e -> if (e != null) { _uiError.value = e; hub.clearConnectError() } }
         }
         // Battery level changes pushed by the band.
         viewModelScope.launch {
@@ -137,81 +120,18 @@ class ProbeViewModel(app: Application) : AndroidViewModel(app) {
     fun startScan() = guard { client.startScan() }
     fun stopScan() = client.stopScan()
 
-    fun connect(address: String) {
-        userDisconnected = false
-        reconnectJob?.cancel()
-        viewModelScope.launch {
-            try {
-                connectAndSetUp(address)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                _uiError.value = "Connect failed: ${e.message}"
-            }
-        }
-    }
+    fun connect(address: String) = hub.connect(address)
 
-    /** Connect, remember the MAC, do the key handshake, then let the health side sync. */
-    private suspend fun connectAndSetUp(address: String) {
-        client.connect(address)
-        val mac = address.uppercase()
-        _lastMac.value = mac
-        prefs.edit().putString(PREF_LAST_MAC, mac).apply()
-        if (isCrp) {
-            if (_bindKey.value.length == 8) {
-                set(Action.HANDSHAKE, null, "running…", running = true)
-                try {
-                    set(Action.HANDSHAKE, true, doHandshake())
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    set(Action.HANDSHAKE, false, e.message ?: e.toString())
-                }
-            } else {
-                set(Action.HANDSHAKE, false, "No key set. The LC116 ignores HR, find, alarms and history until it gets the key Da Halo sends (1/41).")
-            }
-        }
-        health.onConnected()
-    }
-
-    /** Called once permissions are granted: reconnect to the last band if there is one. */
-    fun autoConnect() {
-        if (autoConnectTried) return
-        autoConnectTried = true
-        val mac = _lastMac.value ?: return
-        val st = client.state.value
-        if (st is ConnState.Idle || st is ConnState.Disconnected || st is ConnState.Failed) connect(mac)
-    }
-
-    private fun scheduleReconnect() {
-        if (!health.settings.value.autoReconnect) return
-        val mac = _lastMac.value ?: return
-        if (reconnectJob?.isActive == true) return
-        reconnectJob = viewModelScope.launch {
-            var wait = 10_000L
-            while (!userDisconnected && !client.isReady) {
-                delay(wait)
-                val st = client.state.value
-                if (userDisconnected || client.isReady || st is ConnState.Connecting || st is ConnState.Setup) continue
-                log.info("auto-reconnect to $mac")
-                try {
-                    connectAndSetUp(mac)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    log.warn("auto-reconnect failed: ${e.message}")
-                }
-                wait = (wait * 2).coerceAtMost(120_000L)
-            }
-        }
+    /** The app became visible: reconnect to the last band and (re)start the background service. */
+    fun onAppVisible() {
+        hub.autoConnect()
+        hub.startService()
     }
 
     fun disconnect() {
-        userDisconnected = true
-        reconnectJob?.cancel()
         stopHeartRate(sendStop = false)
         jobs.values.forEach { it.cancel() }
-        client.disconnect()
+        hub.disconnect()
     }
 
     fun setVersionOverride(v: MoyoungClient.VersionOverride) { client.versionOverride = v }
@@ -219,31 +139,8 @@ class ProbeViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------------------------------------------------------- 0. CRP key handshake
 
-    /**
-     * Replays Da Halo's opening handshake from the 2026-12-11 capture: 1/41 [00] (state), then
-     * 1/41 [01, 08, key]. Da Halo got [00 01] and, with its current key, [01 00]. Its other
-     * steps (10/11, 1/41 [02], an older key) are not replayed: their meaning is unknown.
-     */
-    fun handshake() = run(Action.HANDSHAKE) { doHandshake() }
-
-    private suspend fun doHandshake(): String {
-        if (!isCrp) throw BandException("Only for CRP bands (service FDDA)")
-        val key = _bindKey.value
-        if (key.length != 8) throw BandException("Enter the 8-digit key from the Da Halo capture first")
-        val out = StringBuilder()
-        val q = CrpProtocol.queryBindState()
-        val s = client.send(q, ResponseSpec(3_000) { it.group == 1 && it.cmd == CrpCmd.BIND_KEY && it.payload.firstOrNull()?.toInt() == 0 })
-        out.appendLine("state 1/41 00 → ${s?.payload?.toHex()}  (Da Halo got 00 01)")
-        val k = CrpProtocol.presentBindKey(key)
-        val r = client.send(k, ResponseSpec(3_000) { it.group == 1 && it.cmd == CrpCmd.BIND_KEY && it.payload.firstOrNull()?.toInt() == 1 })
-        val res = r?.payload?.getOrNull(1)?.toInt()
-        out.append("key → ${r?.payload?.toHex()}  " + when (res) {
-            0 -> "(01 00: same answer Da Halo got before everything worked)"
-            1 -> "(01 01: Da Halo got this for its OLD key, then switched keys. Check the key)"
-            else -> "(unexpected)"
-        })
-        return out.toString()
-    }
+    /** Lab button: replay Da Halo's 1/41 key handshake (see [BandHub.handshake]). */
+    fun handshake() = run(Action.HANDSHAKE) { hub.handshake() }
 
     // ---------------------------------------------------------------- 1. battery
 
@@ -837,7 +734,10 @@ class ProbeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
-        client.disconnect("app closed")
+        // Lab jobs (HR loop, wake test) end with this screen; the link stays with the hub,
+        // unless the background service is off.
+        stopHeartRate()
+        hub.releaseForAppClose()
         super.onCleared()
     }
 
@@ -846,7 +746,5 @@ class ProbeViewModel(app: Application) : AndroidViewModel(app) {
         const val SLEEP_TIMEOUT_MS = 30_000L
         const val FETCH_TIMEOUT_MS = 10_000L
         const val DEFAULT_MAC = "D9:D3:A7:41:71:55"
-        private const val PREF_BIND_KEY = "crp_bind_key"
-        private const val PREF_LAST_MAC = "last_mac"
     }
 }
