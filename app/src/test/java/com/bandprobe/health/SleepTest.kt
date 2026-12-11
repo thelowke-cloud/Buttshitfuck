@@ -119,4 +119,12 @@ class SleepTest {
         // HR log: 2 pages of 12 h.
         assertEquals(1..1, HealthController.recentPages(23 * 60 + 59, 2))
     }
+
+    @Test fun liveHeartRatePausesAtNight() {
+        assertTrue(HealthSettings.livePaused(22))
+        assertTrue(HealthSettings.livePaused(3))
+        assertTrue(HealthSettings.livePaused(7))
+        assertFalse(HealthSettings.livePaused(8))
+        assertFalse(HealthSettings.livePaused(21))
+    }
 }
