@@ -1,0 +1,142 @@
+package com.bandprobe.health
+
+import java.io.File
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+
+/** Kinds of spot measurements the app can take and keep. */
+enum class Metric(val title: String, val unit: String, val emoji: String) {
+    HR("Heart rate", "bpm", "❤️"),
+    SPO2("Blood oxygen", "%", "🫁"),
+    STRESS("Stress", "", "🧠"),
+}
+
+data class Measurement(val metric: Metric, val at: Instant, val value: Int)
+
+data class DaySteps(val date: LocalDate, val steps: Int, val meters: Int, val kcal: Int)
+
+/**
+ * Health history, on this phone only: plain text files in the app's private folder, nothing
+ * leaves the device (the app has no internet permission). One line per record so a half-written
+ * file loses at most one line.
+ *
+ *  - measurements.csv   metric,epochMillis,value
+ *  - steps.csv          date,steps,meters,kcal   (last value of each day wins)
+ *  - hr/<date>.csv      288 comma-separated bpm (5-minute slots of the band's own HR log, 0 = none)
+ */
+class HealthStore(private val dir: File) {
+
+    private val measurementsFile get() = File(dir, "measurements.csv")
+    private val stepsFile get() = File(dir, "steps.csv")
+    private val hrDir get() = File(dir, "hr")
+
+    @Synchronized
+    fun addMeasurement(m: Measurement) {
+        dir.mkdirs()
+        measurementsFile.appendText(encodeMeasurement(m) + "\n")
+    }
+
+    @Synchronized
+    fun measurements(): List<Measurement> =
+        if (!measurementsFile.exists()) emptyList()
+        else measurementsFile.readLines().mapNotNull(::decodeMeasurement).sortedByDescending { it.at }
+
+    @Synchronized
+    fun deleteMeasurement(m: Measurement) {
+        val keep = measurements().filterNot { it == m }.sortedBy { it.at }
+        dir.mkdirs()
+        measurementsFile.writeText(keep.joinToString("") { encodeMeasurement(it) + "\n" })
+    }
+
+    /** Keeps one row per day; a later reading of the same day replaces the earlier one. */
+    @Synchronized
+    fun saveSteps(d: DaySteps) {
+        val all = stepsByDay().toMutableMap()
+        all[d.date] = d
+        dir.mkdirs()
+        stepsFile.writeText(all.values.sortedBy { it.date }.joinToString("") { encodeSteps(it) + "\n" })
+    }
+
+    @Synchronized
+    fun stepsByDay(): Map<LocalDate, DaySteps> =
+        if (!stepsFile.exists()) emptyMap()
+        else stepsFile.readLines().mapNotNull(::decodeSteps).associateBy { it.date }
+
+    /** Merges a day's HR log: a slot that is 0 in the new data keeps the stored value. */
+    @Synchronized
+    fun saveHrDay(date: LocalDate, bpm: IntArray) {
+        require(bpm.size == SLOTS_PER_DAY)
+        val old = hrDay(date)
+        val merged = IntArray(SLOTS_PER_DAY) { i -> if (bpm[i] != 0) bpm[i] else old?.get(i) ?: 0 }
+        hrDir.mkdirs()
+        File(hrDir, "$date.csv").writeText(merged.joinToString(","))
+    }
+
+    @Synchronized
+    fun hrDay(date: LocalDate): IntArray? {
+        val f = File(hrDir, "$date.csv")
+        if (!f.exists()) return null
+        return decodeHrDay(f.readText())
+    }
+
+    /** All files as one CSV-ish text, for sharing a backup. */
+    @Synchronized
+    fun exportText(): String = buildString {
+        appendLine("# Band Probe health export")
+        appendLine("# measurements: metric,epochMillis,value")
+        if (measurementsFile.exists()) append(measurementsFile.readText())
+        appendLine("# steps: date,steps,meters,kcal")
+        if (stepsFile.exists()) append(stepsFile.readText())
+        hrDir.listFiles()?.sortedBy { it.name }?.forEach {
+            appendLine("# hr ${it.nameWithoutExtension} (288 five-minute slots)")
+            appendLine(it.readText())
+        }
+    }
+
+    companion object {
+        const val SLOTS_PER_DAY = 288
+
+        fun encodeMeasurement(m: Measurement) = "${m.metric.name},${m.at.toEpochMilli()},${m.value}"
+
+        fun decodeMeasurement(line: String): Measurement? {
+            val p = line.trim().split(',')
+            if (p.size != 3) return null
+            val metric = Metric.entries.firstOrNull { it.name == p[0] } ?: return null
+            val at = p[1].toLongOrNull() ?: return null
+            val v = p[2].toIntOrNull() ?: return null
+            return Measurement(metric, Instant.ofEpochMilli(at), v)
+        }
+
+        fun encodeSteps(d: DaySteps) = "${d.date},${d.steps},${d.meters},${d.kcal}"
+
+        fun decodeSteps(line: String): DaySteps? {
+            val p = line.trim().split(',')
+            if (p.size != 4) return null
+            val date = runCatching { LocalDate.parse(p[0]) }.getOrNull() ?: return null
+            val n = p.drop(1).map { it.toIntOrNull() ?: return null }
+            return DaySteps(date, n[0], n[1], n[2])
+        }
+
+        fun decodeHrDay(text: String): IntArray? {
+            val p = text.trim().split(',')
+            if (p.size != SLOTS_PER_DAY) return null
+            return IntArray(SLOTS_PER_DAY) { p[it].trim().toIntOrNull() ?: 0 }
+        }
+
+        fun dateOf(at: Instant, zone: ZoneId): LocalDate = at.atZone(zone).toLocalDate()
+    }
+}
+
+/** Simple stats over the non-zero slots of a day's HR log. */
+data class HrStats(val min: Int, val avg: Int, val max: Int, val count: Int, val latest: Int, val latestSlot: Int) {
+    companion object {
+        fun of(bpm: IntArray?): HrStats? {
+            if (bpm == null) return null
+            val idx = bpm.indices.filter { bpm[it] > 0 }
+            if (idx.isEmpty()) return null
+            val v = idx.map { bpm[it] }
+            return HrStats(v.min(), v.average().toInt(), v.max(), v.size, bpm[idx.last()], idx.last())
+        }
+    }
+}

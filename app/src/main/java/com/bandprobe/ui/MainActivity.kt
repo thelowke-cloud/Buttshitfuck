@@ -43,11 +43,27 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(colorScheme = colors) {
                 Surface {
                     var granted by remember { mutableStateOf(hasPermissions()) }
+                    var notifyOk by remember { mutableStateOf(hasNotificationPermission()) }
+                    val notifyLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+                        notifyOk = hasNotificationPermission()
+                    }
                     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
                         granted = hasPermissions()
+                        // Ask for notifications right after Bluetooth, once.
+                        if (!notifyOk && Build.VERSION.SDK_INT >= 33) notifyLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                     }
                     LaunchedEffect(Unit) { if (!granted) launcher.launch(requiredPermissions()) }
-                    ProbeScreen(vm, granted) { launcher.launch(requiredPermissions()) }
+                    // Reconnect to the band used last time as soon as Bluetooth is allowed.
+                    LaunchedEffect(granted) { if (granted) vm.autoConnect() }
+                    HealthApp(
+                        vm = vm,
+                        permissionsOk = granted,
+                        requestPermissions = { launcher.launch(requiredPermissions()) },
+                        notificationsOk = notifyOk,
+                        requestNotifications = {
+                            if (Build.VERSION.SDK_INT >= 33) notifyLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        },
+                    )
                 }
             }
         }
@@ -60,6 +76,9 @@ class MainActivity : ComponentActivity() {
             // Android 8–11 needs location permission for BLE scan results.
             arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
         }
+
+    private fun hasNotificationPermission() = Build.VERSION.SDK_INT < 33 ||
+        ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 
     private fun hasPermissions() = requiredPermissions().all {
         ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED

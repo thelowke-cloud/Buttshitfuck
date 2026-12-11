@@ -1,0 +1,302 @@
+package com.bandprobe.ui
+
+import android.content.Intent
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.bandprobe.band.MoyoungClient.ConnState
+import com.bandprobe.health.HealthSettings
+import com.bandprobe.health.HrStats
+import com.bandprobe.health.Metric
+import java.time.DayOfWeek
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
+import java.time.format.TextStyle
+import java.util.Locale
+
+@Composable
+fun TodayScreen(
+    vm: ProbeViewModel,
+    permissionsOk: Boolean,
+    requestPermissions: () -> Unit,
+    notificationsOk: Boolean,
+    requestNotifications: () -> Unit,
+    goTo: (Tab) -> Unit,
+) {
+    LazyColumn(
+        Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        item {
+            Column {
+                Text(LocalDate.now().format(DateTimeFormatter.ofPattern("EEEE, d MMMM")), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("Today", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+            }
+        }
+        if (!permissionsOk) item {
+            HealthCard("Bluetooth permission needed") {
+                Text("The app needs Bluetooth access to talk to your band.")
+                Button(onClick = requestPermissions) { Text("Grant") }
+            }
+        }
+        item { ConnectionBar(vm, goTo) }
+        item { StepsCard(vm) }
+        item { HeartCard(vm, goTo) }
+        item { BandCard(vm, goTo) }
+        item { SettingsCard(vm, notificationsOk, requestNotifications) }
+        item {
+            Text(
+                "Not a medical device. Values come from the band's own sensors.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 4.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun StepsCard(vm: ProbeViewModel) {
+    val today by vm.health.today.collectAsState()
+    val history by vm.health.stepsHistory.collectAsState()
+    val settings by vm.health.settings.collectAsState()
+    val steps = today.steps
+    val goal = settings.stepGoal
+    HealthCard("Steps") {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            GoalRing(progress = (steps?.steps ?: 0).toFloat() / goal.coerceAtLeast(1), size = 128.dp) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("${steps?.steps ?: "–"}", fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                    Text("of $goal", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            Spacer(Modifier.width(20.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Stat("Distance", steps?.let { "%.2f km".format(it.distanceMeters / 1000.0) } ?: "–")
+                Stat("Calories", steps?.let { "${it.calories} kcal" } ?: "–")
+                val left = steps?.let { goal - it.steps }
+                Stat("To goal", when { left == null -> "–"; left <= 0 -> "done 🎉"; else -> "$left steps" })
+            }
+        }
+        val days = (6 downTo 0).map { LocalDate.now().minusDays(it.toLong()) }
+        val values = days.map { d -> if (d == LocalDate.now()) steps?.steps ?: history[d]?.steps ?: 0 else history[d]?.steps ?: 0 }
+        if (values.count { it > 0 } >= 1) {
+            HorizontalDivider()
+            Text("Last 7 days", style = MaterialTheme.typography.labelLarge)
+            DayBars(
+                labels = days.map { if (it == LocalDate.now()) "Today" else it.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.getDefault()) },
+                values = values,
+                goal = goal,
+            )
+            val past = values.dropLast(1).filter { it > 0 }
+            if (past.isNotEmpty()) Text("Daily average ${past.average().toInt()} steps over ${past.size} day(s)", style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+@Composable
+private fun Stat(label: String, value: String) {
+    Column {
+        Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(value, style = MaterialTheme.typography.titleMedium)
+    }
+}
+
+@Composable
+private fun HeartCard(vm: ProbeViewModel, goTo: (Tab) -> Unit) {
+    val today by vm.health.today.collectAsState()
+    val measurements by vm.health.measurements.collectAsState()
+    val stats = HrStats.of(today.hr)
+    HealthCard("Heart rate", trailing = {
+        OutlinedButton(onClick = { goTo(Tab.MEASURE); vm.health.measure(Metric.HR) }) { Text("Measure") }
+    }) {
+        Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+            val last = measurements.firstOrNull { it.metric == Metric.HR }
+            val live = today.liveBpm?.takeIf { System.currentTimeMillis() - today.liveAt < 60_000 }
+            Stat(if (live != null) "Live" else "Last", live?.let { "$it bpm" } ?: last?.let { "${it.value} bpm" } ?: "–")
+            if (stats != null) {
+                Stat("Low", "${stats.min}")
+                Stat("Avg", "${stats.avg}")
+                Stat("High", "${stats.max}")
+            }
+        }
+        val hr = today.hr
+        if (hr != null) HrDayChart(hr)
+        else Text(
+            "The band logs your heart rate every 5 minutes on its own. Sync to load today's log.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun BandCard(vm: ProbeViewModel, goTo: (Tab) -> Unit) {
+    val today by vm.health.today.collectAsState()
+    val state by vm.client.state.collectAsState()
+    val ready = state == ConnState.Ready
+    HealthCard("Band") {
+        Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+            Stat("Battery", today.battery?.let { "$it %" + if (today.charging) " ⚡" else "" } ?: "–")
+            Stat("Wearing", when (today.worn) { true -> "yes"; false -> "no"; null -> "–" })
+            Stat("Next alarm", nextAlarmText(today.alarms) ?: "–")
+        }
+        Text("Vibration strength", style = MaterialTheme.typography.labelLarge)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            for (l in 1..3) {
+                FilterChip(
+                    selected = today.vibration == l,
+                    enabled = ready,
+                    onClick = { vm.health.setVibration(l) },
+                    label = { Text(listOf("Gentle", "Medium", "Strong")[l - 1]) },
+                )
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = vm.health::findBand, enabled = ready) { Text("📳 Find band") }
+            OutlinedButton(onClick = { goTo(Tab.ALARMS) }) { Text("⏰ Alarms") }
+        }
+        if (today.syncProblems.isNotEmpty()) {
+            Text(
+                "Last sync had problems:\n" + today.syncProblems.joinToString("\n"),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+    }
+}
+
+/** The next enabled alarm from the band's list, as "Mon 06:30". */
+fun nextAlarmText(alarms: List<com.bandprobe.band.BandAlarm>?): String? {
+    val now = LocalDateTime.now()
+    val next = alarms.orEmpty().filter { it.enabled && it.days.isNotEmpty() }.flatMap { a ->
+        (0..7).mapNotNull { d ->
+            val date = now.toLocalDate().plusDays(d.toLong())
+            val t = date.atTime(a.hour, a.minute)
+            if (date.dayOfWeek in a.days && t.isAfter(now)) t else null
+        }.take(1)
+    }.minOrNull() ?: return null
+    val day = when (next.toLocalDate()) {
+        now.toLocalDate() -> "Today"
+        now.toLocalDate().plusDays(1) -> "Tomorrow"
+        else -> next.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.getDefault())
+    }
+    return "$day %02d:%02d".format(next.hour, next.minute)
+}
+
+@Composable
+private fun SettingsCard(vm: ProbeViewModel, notificationsOk: Boolean, requestNotifications: () -> Unit) {
+    val s by vm.health.settings.collectAsState()
+    val ctx = LocalContext.current
+    var expanded by remember { mutableStateOf(false) }
+    HealthCard("Goals & notifications", trailing = {
+        androidx.compose.material3.TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "Hide" else "Edit") }
+    }) {
+        if (!expanded) {
+            Text(
+                buildList {
+                    add("Goal ${s.stepGoal} steps")
+                    if (s.moveMinutes > 0) add("move reminder every ${s.moveMinutes} min")
+                    if (s.hrHigh > 0) add("HR alert ≥ ${s.hrHigh}")
+                }.joinToString(" · "),
+                style = MaterialTheme.typography.bodySmall,
+            )
+            if (!notificationsOk) Button(onClick = requestNotifications) { Text("Allow notifications") }
+            return@HealthCard
+        }
+        if (!notificationsOk) {
+            Text("Notifications are off for this app.", color = MaterialTheme.colorScheme.error)
+            Button(onClick = requestNotifications) { Text("Allow notifications") }
+        }
+        var goalText by remember(s.stepGoal) { mutableStateOf(s.stepGoal.toString()) }
+        OutlinedTextField(
+            value = goalText,
+            onValueChange = { t ->
+                goalText = t.filter(Char::isDigit).take(6)
+                goalText.toIntOrNull()?.takeIf { it in 500..100_000 }?.let { g -> vm.health.updateSettings { it.copy(stepGoal = g) } }
+            },
+            label = { Text("Daily step goal") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Toggle("Step goal reached", s.notifyGoal) { v -> vm.health.updateSettings { it.copy(notifyGoal = v) } }
+        Toggle("Band battery low (20 %)", s.notifyBattery) { v -> vm.health.updateSettings { it.copy(notifyBattery = v) } }
+        Toggle("Band taken off the wrist", s.notifyWear) { v -> vm.health.updateSettings { it.copy(notifyWear = v) } }
+        Toggle("Band disconnected", s.notifyLink) { v -> vm.health.updateSettings { it.copy(notifyLink = v) } }
+        Toggle("Reconnect automatically", s.autoReconnect) { v -> vm.health.updateSettings { it.copy(autoReconnect = v) } }
+        Choice("Move reminder (buzzes the band, 09–21 h)", listOf(0, 30, 45, 60, 90), s.moveMinutes, { if (it == 0) "Off" else "$it min" }) { v ->
+            vm.health.updateSettings { it.copy(moveMinutes = v) }
+        }
+        Text("Fires when you took fewer than ${HealthSettings.MOVE_MIN_STEPS} steps in that time.", style = MaterialTheme.typography.bodySmall)
+        Choice("High heart-rate alert", listOf(0, 110, 120, 140, 160), s.hrHigh, { if (it == 0) "Off" else "≥ $it" }) { v ->
+            vm.health.updateSettings { it.copy(hrHigh = v) }
+        }
+        Text(
+            "There is no background service yet, so reminders and alerts work only while the app is open or recently used.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        HorizontalDivider()
+        OutlinedButton(onClick = {
+            val send = Intent(Intent.ACTION_SEND).setType("text/plain")
+                .putExtra(Intent.EXTRA_SUBJECT, "Band Probe health export")
+                .putExtra(Intent.EXTRA_TEXT, vm.health.exportText())
+            ctx.startActivity(Intent.createChooser(send, "Export health data"))
+        }) { Text("Export my data") }
+    }
+}
+
+@Composable
+fun Toggle(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+        Text(label, modifier = Modifier.weight(1f))
+        Switch(checked = checked, onCheckedChange = onChange)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun <T> Choice(label: String, options: List<T>, selected: T, text: (T) -> String, onSelect: (T) -> Unit) {
+    Text(label, style = MaterialTheme.typography.labelLarge)
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        options.forEach { o -> FilterChip(selected = o == selected, onClick = { onSelect(o) }, label = { Text(text(o)) }) }
+    }
+}
+
+/** Short weekday names in the band's order (Mon first) for alarm chips. */
+val WEEK: List<DayOfWeek> = DayOfWeek.entries

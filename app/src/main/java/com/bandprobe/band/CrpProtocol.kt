@@ -56,6 +56,8 @@ object CrpCmd {
 
     const val SET_TIME = 1                 // 1/1   [epochLE(4), 8]
     const val MEASURE_HR = 9               // 1/9   [1 start | 0 stop] -> 1/9 [bpm]
+    const val MEASURE_SPO2 = 11            // 1/11  [1] -> ~43 s later 1/11 [percent] (Da Halo, 18:47 capture)
+    const val MEASURE_STRESS = 14          // 1/14  [1] -> ~31 s later 1/14 [score]   (Da Halo, 18:48 capture)
     const val QUERY_TIMING_HR_STATE = 6    // 2/6   -> interval minutes (0 = off)
     const val QUERY_SLEEP = 14             // 2/14  [day] -> [day, (stage, h, m)*]
     const val QUERY_TIMING_HR = 15         // 2/15  [day, frameIndex] -> [day, frame, 144 x bpm]
@@ -92,6 +94,8 @@ object CrpCmd {
     val ALLOWED: Set<Pair<Int, Int>> = setOf(
         GROUP_DEVICE to SET_TIME,
         GROUP_DEVICE to MEASURE_HR,
+        GROUP_DEVICE to MEASURE_SPO2,
+        GROUP_DEVICE to MEASURE_STRESS,
         GROUP_DEVICE to BIND_KEY,
         GROUP_HISTORY to QUERY_TIMING_HR_STATE,
         GROUP_HISTORY to QUERY_SLEEP,
@@ -187,6 +191,12 @@ object CrpProtocol {
     fun measureHeartRate(start: Boolean) =
         Command(CrpCmd.MEASURE_HR, byteArrayOf(if (start) 1 else 0), if (start) "HR_START" else "HR_STOP", CrpCmd.GROUP_DEVICE)
 
+    /** 1/11 [01]: exactly what Da Halo sent. No stop command was captured; the band ends it itself. */
+    fun measureSpO2() = Command(CrpCmd.MEASURE_SPO2, byteArrayOf(1), "SPO2_START", CrpCmd.GROUP_DEVICE)
+
+    /** 1/14 [01]: exactly what Da Halo sent. No stop command was captured; the band ends it itself. */
+    fun measureStress() = Command(CrpCmd.MEASURE_STRESS, byteArrayOf(1), "STRESS_START", CrpCmd.GROUP_DEVICE)
+
     fun queryFirmware() = Command(CrpCmd.QUERY_FIRMWARE, ByteArray(0), "FIRMWARE?", CrpCmd.GROUP_SYSTEM)
     fun queryBattery() = Command(CrpCmd.QUERY_BATTERY, ByteArray(0), "BATTERY?", CrpCmd.GROUP_SYSTEM)
 
@@ -269,7 +279,10 @@ object CrpProtocol {
         if (reply.group != request.group || reply.cmd != request.cmd) return false
         val dayIndexed = request.group == CrpCmd.GROUP_HISTORY &&
             (request.cmd == CrpCmd.QUERY_SLEEP || request.cmd == CrpCmd.QUERY_TIMING_HR)
-        return !dayIndexed || (reply.payload.isNotEmpty() && reply.payload[0] == request.payload[0])
+        if (!dayIndexed) return true
+        if (reply.payload.isEmpty() || reply.payload[0] != request.payload[0]) return false
+        // 2/15 also echoes the page: pages 0 and 1 of the same day must not be mixed up.
+        return request.cmd != CrpCmd.QUERY_TIMING_HR || (reply.payload.size > 1 && reply.payload[1] == request.payload[1])
     }
 
     // ------------------------------------------------------------------ decoders
@@ -279,6 +292,35 @@ object CrpProtocol {
         if (f.group != CrpCmd.GROUP_DEVICE || f.cmd != CrpCmd.MEASURE_HR || f.payload.isEmpty()) return null
         val v = f.payload[0].toInt() and 0xFF
         return if (v in 40..200) v else null
+    }
+
+    /** 1/11 result: percent. Da Halo got 0x61 = 97. Values outside 70..100 (0, 0xFF) mean "no reading". */
+    fun decodeSpO2(f: Frame): Int? {
+        if (f.group != CrpCmd.GROUP_DEVICE || f.cmd != CrpCmd.MEASURE_SPO2 || f.payload.isEmpty()) return null
+        val v = f.payload[0].toInt() and 0xFF
+        return if (v in 70..100) v else null
+    }
+
+    /** 1/14 result: stress score. Da Halo got 0x2D = 45. 0 and values above 100 (0xFF) mean "no reading". */
+    fun decodeStress(f: Frame): Int? {
+        if (f.group != CrpCmd.GROUP_DEVICE || f.cmd != CrpCmd.MEASURE_STRESS || f.payload.isEmpty()) return null
+        val v = f.payload[0].toInt() and 0xFF
+        return if (v in 1..100) v else null
+    }
+
+    /**
+     * 2/15 reply: [day, page, 144 x bpm]. Day 0 = today, 1 = yesterday … (Da Halo asks 0..6).
+     * Page 0 = 00:00–11:55, page 1 = 12:00–23:55, 5-minute slots; 0 = no value. A day the band
+     * has no log for comes back as just [day, page] (seen for days 1..6 on the new band).
+     */
+    class HrTimelinePage(val day: Int, val page: Int, val bpm: IntArray)
+
+    fun decodeTimingHr(f: Frame): HrTimelinePage {
+        if (f.group != CrpCmd.GROUP_HISTORY || f.cmd != CrpCmd.QUERY_TIMING_HR) throw ProtocolException("not a 2/15 reply")
+        val p = f.payload
+        if (p.size != 2 && p.size != 2 + 144) throw ProtocolException("2/15 reply has ${p.size} bytes, expected 2 or 146")
+        val bpm = IntArray(144) { i -> (p.getOrNull(2 + i)?.toInt()?.and(0xFF) ?: 0).let { if (it in 30..220) it else 0 } }
+        return HrTimelinePage(p[0].toInt() and 0xFF, p[1].toInt() and 0xFF, bpm)
     }
 
     /** 3/7 push: false = band not on the wrist (spot measurements then return nothing). */

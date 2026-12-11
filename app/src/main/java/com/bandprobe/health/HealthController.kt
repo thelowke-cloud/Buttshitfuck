@@ -1,0 +1,487 @@
+package com.bandprobe.health
+
+import android.app.Application
+import android.content.Context
+import com.bandprobe.band.BandAlarm
+import com.bandprobe.band.BandException
+import com.bandprobe.band.BandFamily
+import com.bandprobe.band.BleLog
+import com.bandprobe.band.CrpCmd
+import com.bandprobe.band.CrpProtocol
+import com.bandprobe.band.CrpUuids
+import com.bandprobe.band.Frame
+import com.bandprobe.band.MoyoungClient
+import com.bandprobe.band.MoyoungClient.ResponseSpec
+import com.bandprobe.band.MoyoungProtocol
+import com.bandprobe.band.MoyoungUuids
+import com.bandprobe.band.ProtocolException
+import com.bandprobe.band.StepsReading
+import com.bandprobe.band.toHex
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.time.Instant
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.LocalTime
+import java.time.ZoneId
+
+/** What the Today screen shows. Everything is null until the band has told us. */
+data class Today(
+    val battery: Int? = null,
+    val charging: Boolean = false,
+    val steps: StepsReading? = null,
+    val worn: Boolean? = null,
+    val liveBpm: Int? = null,
+    /** When [liveBpm] arrived (System.currentTimeMillis). */
+    val liveAt: Long = 0,
+    val vibration: Int? = null,
+    val alarms: List<BandAlarm>? = null,
+    /** Today's 288 five-minute HR slots from the band's own log (2/15), 0 = none. */
+    val hr: IntArray? = null,
+    val lastSync: Instant? = null,
+    /** Non-null while a sync runs: what it is doing now. */
+    val syncing: String? = null,
+    val syncProblems: List<String> = emptyList(),
+)
+
+data class MeasureState(val metric: Metric, val startedAt: Long, val expectedMs: Long, val live: Int? = null, val note: String? = null)
+
+data class HealthSettings(
+    val stepGoal: Int = 8000,
+    val notifyGoal: Boolean = true,
+    val notifyBattery: Boolean = true,
+    val notifyWear: Boolean = false,
+    val notifyLink: Boolean = true,
+    /** 0 = off. Notify when a heart-rate value above this arrives. */
+    val hrHigh: Int = 0,
+    /** 0 = off. Buzz the band when fewer than [MOVE_MIN_STEPS] steps in this many minutes (09–21 h). */
+    val moveMinutes: Int = 0,
+    val autoReconnect: Boolean = true,
+) {
+    companion object {
+        const val MOVE_MIN_STEPS = 50
+    }
+}
+
+/**
+ * The "health app" side: keeps today's numbers, spot measurements, history and notifications.
+ * Uses only commands already on [CrpCmd.ALLOWED] (all captured from Da Halo). Lives as long as
+ * the ViewModel: there is no background service, so nothing runs once the app process is gone.
+ */
+class HealthController(
+    app: Application,
+    private val client: MoyoungClient,
+    private val log: BleLog,
+    private val scope: CoroutineScope,
+) {
+    val store = HealthStore(File(app.filesDir, "health"))
+    val notifier = Notifier(app)
+    private val prefs = app.getSharedPreferences("bandprobe", Context.MODE_PRIVATE)
+    private val zone: ZoneId get() = ZoneId.systemDefault()
+
+    private val _today = MutableStateFlow(Today())
+    val today: StateFlow<Today> = _today.asStateFlow()
+
+    private val _measuring = MutableStateFlow<MeasureState?>(null)
+    val measuring: StateFlow<MeasureState?> = _measuring.asStateFlow()
+
+    private val _lastResult = MutableStateFlow<String?>(null)
+    /** Text of the last finished/failed measurement, for the Measure screen. */
+    val lastResult: StateFlow<String?> = _lastResult.asStateFlow()
+
+    private val _measurements = MutableStateFlow(store.measurements())
+    val measurements: StateFlow<List<Measurement>> = _measurements.asStateFlow()
+
+    private val _stepsHistory = MutableStateFlow(store.stepsByDay())
+    val stepsHistory: StateFlow<Map<LocalDate, DaySteps>> = _stepsHistory.asStateFlow()
+
+    private val _settings = MutableStateFlow(loadSettings())
+    val settings: StateFlow<HealthSettings> = _settings.asStateFlow()
+
+    private val _alarmMessage = MutableStateFlow<String?>(null)
+    val alarmMessage: StateFlow<String?> = _alarmMessage.asStateFlow()
+
+    private var syncJob: Job? = null
+    private var measureJob: Job? = null
+    private var periodicJob: Job? = null
+    private var lastStepsSave = 0L
+    private var lastHrHighAt = 0L
+
+    private val isCrp get() = client.family.value == BandFamily.CRP
+
+    init {
+        _today.update { it.copy(hr = store.hrDay(LocalDate.now(zone)), steps = store.stepsByDay()[LocalDate.now(zone)]?.let { d -> StepsReading(d.steps, d.meters, d.kcal) }) }
+        scope.launch { client.batteryNotifications.collect { onBattery(it.percent, it.charging) } }
+        scope.launch { client.stepsNotifications.collect { onSteps(it) } }
+        scope.launch { client.standardHeartRate.collect { onLiveBpm(it) } }
+        scope.launch {
+            client.incoming.collect { inc ->
+                val f = inc.frame
+                CrpProtocol.decodeWearState(f)?.let { onWear(it) }
+                CrpProtocol.decodeHeartRate(f)?.let { onLiveBpm(it) }
+            }
+        }
+        scope.launch { moveReminderLoop() }
+    }
+
+    // ------------------------------------------------------------------ connection hooks
+
+    /** Called by the ViewModel once the link is up and the key handshake is done. */
+    fun onConnected() {
+        sync()
+        periodicJob?.cancel()
+        periodicJob = scope.launch {
+            while (true) {
+                delay(15 * 60_000L)
+                if (client.isReady) doSync(full = false)
+            }
+        }
+    }
+
+    fun onLinkLost(userInitiated: Boolean) {
+        periodicJob?.cancel()
+        measureJob?.cancel()
+        _today.update { it.copy(liveBpm = null, worn = null, syncing = null) }
+        if (!userInitiated && _settings.value.notifyLink) {
+            notifier.post(Notifier.ID_LINK, Notifier.Channel.BAND, "Band disconnected", "Reconnecting while the app is open.")
+        }
+    }
+
+    // ------------------------------------------------------------------ sync
+
+    fun sync() {
+        if (syncJob?.isActive == true || !client.isReady) return
+        syncJob = scope.launch { doSync(full = true) }
+    }
+
+    /**
+     * Full sync: band clock, battery, steps, HR log for the last 7 days, vibration level and
+     * alarms. The periodic one skips the older HR days and the settings.
+     */
+    private suspend fun doSync(full: Boolean) {
+        val problems = mutableListOf<String>()
+        suspend fun step(name: String, block: suspend () -> Unit) {
+            _today.update { it.copy(syncing = name) }
+            try {
+                block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                problems += "$name: ${e.message}"
+                log.warn("sync $name: ${e.message}")
+            }
+        }
+        if (isCrp && full) step("Setting band clock") {
+            client.send(CrpProtocol.setTime(LocalDateTime.now(TIME_ZONE).withNano(0)), null)
+        }
+        step("Battery") {
+            val b = MoyoungProtocol.decodeBattery(client.readCharacteristic(MoyoungUuids.SERVICE_BATTERY, MoyoungUuids.CHAR_BATTERY_LEVEL))
+            onBattery(b.percent, b.charging)
+        }
+        if (isCrp) {
+            step("Steps") { onSteps(MoyoungProtocol.decodeSteps(client.readCharacteristic(CrpUuids.SERVICE, CrpUuids.CHAR_STEPS)), force = true) }
+            for (day in 0..(if (full) 6 else 0)) {
+                step(if (day == 0) "Heart-rate log" else "Heart-rate log, $day day(s) ago") { fetchHrDay(day) }
+            }
+            if (full) {
+                step("Vibration level") {
+                    val f = client.send(CrpProtocol.queryVibration(), ResponseSpec(3_000) { CrpProtocol.isVibrationReply(it) }, attempts = 2)
+                    f?.let { r -> _today.update { it.copy(vibration = CrpProtocol.decodeVibration(r)) } }
+                }
+                step("Alarms") { loadAlarms() }
+            }
+        }
+        _today.update { it.copy(syncing = null, lastSync = Instant.now(), syncProblems = problems) }
+    }
+
+    private suspend fun fetchHrDay(day: Int) {
+        val date = LocalDate.now(zone).minusDays(day.toLong())
+        val slots = IntArray(HealthStore.SLOTS_PER_DAY)
+        var any = false
+        for (page in 0..1) {
+            val q = CrpProtocol.queryTimingHr(day, page)
+            val f = client.send(q, ResponseSpec.crp(q, 6_000)) ?: throw BandException("no 2/15 reply")
+            val p = CrpProtocol.decodeTimingHr(f)
+            p.bpm.copyInto(slots, page * 144)
+            any = any || p.bpm.any { it > 0 }
+        }
+        if (any) store.saveHrDay(date, slots)
+        if (day == 0) _today.update { it.copy(hr = store.hrDay(date)) }
+    }
+
+    // ------------------------------------------------------------------ pushes from the band
+
+    private fun onBattery(percent: Int, charging: Boolean) {
+        _today.update { it.copy(battery = percent, charging = charging) }
+        val warned = prefs.getBoolean(PREF_BATTERY_WARNED, false)
+        if (_settings.value.notifyBattery && !charging && percent <= 20 && !warned) {
+            notifier.post(Notifier.ID_BATTERY, Notifier.Channel.BAND, "Band battery $percent %", "Charge it today so tomorrow's alarm still works.")
+            prefs.edit().putBoolean(PREF_BATTERY_WARNED, true).apply()
+        } else if ((charging || percent >= 30) && warned) {
+            prefs.edit().putBoolean(PREF_BATTERY_WARNED, false).apply()
+        }
+    }
+
+    private fun onSteps(s: StepsReading, force: Boolean = false) {
+        _today.update { it.copy(steps = s) }
+        val today = LocalDate.now(zone)
+        val now = System.currentTimeMillis()
+        if (force || now - lastStepsSave > 60_000) {
+            lastStepsSave = now
+            store.saveSteps(DaySteps(today, s.steps, s.distanceMeters, s.calories))
+            _stepsHistory.value = store.stepsByDay()
+        }
+        val goal = _settings.value.stepGoal
+        if (_settings.value.notifyGoal && goal > 0 && s.steps >= goal && prefs.getString(PREF_GOAL_DAY, null) != today.toString()) {
+            prefs.edit().putString(PREF_GOAL_DAY, today.toString()).apply()
+            notifier.post(Notifier.ID_GOAL, Notifier.Channel.GOALS, "🎉 Step goal reached", "${s.steps} steps today (goal $goal).")
+        }
+    }
+
+    private fun onWear(worn: Boolean) {
+        val was = _today.value.worn
+        _today.update { it.copy(worn = worn) }
+        if (!worn && was != false && _settings.value.notifyWear) {
+            notifier.post(Notifier.ID_WEAR, Notifier.Channel.BAND, "Band is off your wrist", "Put it back on so heart rate and steps keep counting.")
+        }
+    }
+
+    private fun onLiveBpm(bpm: Int) {
+        _today.update { it.copy(liveBpm = bpm, liveAt = System.currentTimeMillis()) }
+        _measuring.update { m -> if (m?.metric == Metric.HR) m.copy(live = bpm) else m }
+        val high = _settings.value.hrHigh
+        val now = System.currentTimeMillis()
+        if (high > 0 && bpm >= high && now - lastHrHighAt > 10 * 60_000L) {
+            lastHrHighAt = now
+            notifier.post(Notifier.ID_HR_HIGH, Notifier.Channel.BAND, "High heart rate: $bpm bpm", "Above your alert level of $high bpm.")
+        }
+    }
+
+    // ------------------------------------------------------------------ spot measurements
+
+    /**
+     * HR: 1/9 01, the band streams 2A37 and ends with a final 1/9 value (~30 s), then 1/9 00.
+     * SpO2: 1/11 01, one 1/11 value ~43 s later. Stress: 1/14 01, one 1/14 value ~31 s later.
+     * SpO2/stress have no captured stop command: Cancel only stops waiting.
+     */
+    fun measure(metric: Metric) {
+        if (measureJob?.isActive == true) return
+        if (!client.isReady) { _lastResult.value = "Not connected"; return }
+        if (!isCrp) { _lastResult.value = "Only for CRP bands like the LC116"; return }
+        val expected = when (metric) { Metric.HR -> 30_000L; Metric.SPO2 -> 45_000L; Metric.STRESS -> 35_000L }
+        val timeout = expected * 2 + 15_000
+        _lastResult.value = null
+        measureJob = scope.launch {
+            _measuring.value = MeasureState(metric, System.currentTimeMillis(), expected)
+            var result: Int? = null
+            var offWrist = false
+            try {
+                val done = kotlinx.coroutines.CompletableDeferred<Int>()
+                val listener = launch(start = CoroutineStart.UNDISPATCHED) {
+                    client.incoming.collect { inc ->
+                        val f: Frame = inc.frame
+                        if (CrpProtocol.decodeWearState(f) == false) { offWrist = true; done.completeExceptionally(BandException("off wrist")) }
+                        val v = when (metric) {
+                            Metric.HR -> CrpProtocol.decodeHeartRate(f)
+                            Metric.SPO2 -> CrpProtocol.decodeSpO2(f)
+                            Metric.STRESS -> CrpProtocol.decodeStress(f)
+                        }
+                        if (v != null) done.complete(v)
+                        else if (f.group == CrpCmd.GROUP_DEVICE && f.cmd == startCommand(metric).cmd && f.payload.isNotEmpty()) {
+                            _measuring.update { it?.copy(note = "band answered ${f.payload.toHex()} (no reading)") }
+                        }
+                    }
+                }
+                client.send(startCommand(metric), null)
+                result = kotlinx.coroutines.withTimeoutOrNull(timeout) { runCatching { done.await() }.getOrNull() }
+                listener.cancel()
+                // HR: fall back to the last streamed value if the final 1/9 never came.
+                if (result == null && metric == Metric.HR && !offWrist) result = _measuring.value?.live
+            } catch (e: CancellationException) {
+                _lastResult.value = "Cancelled"
+                throw e
+            } catch (e: Exception) {
+                _lastResult.value = "Failed: ${e.message}"
+            } finally {
+                if (metric == Metric.HR) withContext(NonCancellable) { runCatching { client.send(CrpProtocol.measureHeartRate(false), null) } }
+                _measuring.value = null
+            }
+            val r = result
+            if (r != null) {
+                val m = Measurement(metric, Instant.now(), r)
+                store.addMeasurement(m)
+                _measurements.value = store.measurements()
+                _lastResult.value = "${metric.title}: $r ${metric.unit}".trim()
+                notifier.post(Notifier.ID_MEASURE, Notifier.Channel.MEASURE, "${metric.emoji} ${metric.title}", "$r ${metric.unit}".trim())
+            } else if (_lastResult.value == null) {
+                _lastResult.value = if (offWrist) "The band says it's not on your wrist. Put it on snugly and try again."
+                else "No reading. Keep still with the band snug above the wrist bone, then try again."
+            }
+        }
+    }
+
+    fun cancelMeasure() { measureJob?.cancel() }
+
+    fun deleteMeasurement(m: Measurement) {
+        store.deleteMeasurement(m)
+        _measurements.value = store.measurements()
+    }
+
+    private fun startCommand(metric: Metric) = when (metric) {
+        Metric.HR -> CrpProtocol.measureHeartRate(true)
+        Metric.SPO2 -> CrpProtocol.measureSpO2()
+        Metric.STRESS -> CrpProtocol.measureStress()
+    }
+
+    // ------------------------------------------------------------------ alarms (9/1)
+
+    private suspend fun loadAlarms() {
+        val f = client.send(CrpProtocol.queryAlarms(), ResponseSpec(5_000) { CrpProtocol.isAlarmList(it) }, attempts = 2)
+            ?: throw BandException("no alarm list")
+        _today.update { it.copy(alarms = CrpProtocol.decodeAlarmList(f)) }
+    }
+
+    fun refreshAlarms() = alarmOp("Read") { loadAlarms(); "Alarms read from the band" }
+
+    /** 9/1 00 + body; the band answers with the full list, which replaces ours. */
+    fun saveAlarm(alarm: BandAlarm) = alarmOp("Save") {
+        val cmd = try { CrpProtocol.setAlarm(alarm) } catch (e: ProtocolException) { throw BandException(e.message ?: "refused") }
+        val f = client.send(cmd, ResponseSpec(5_000) { CrpProtocol.isAlarmList(it) }, attempts = 1)
+        if (f != null) _today.update { it.copy(alarms = CrpProtocol.decodeAlarmList(f)) } else loadAlarms()
+        val stored = _today.value.alarms?.firstOrNull { it.slot == alarm.slot }
+        when {
+            stored == null -> "⚠️ The band didn't keep slot ${alarm.slot}. It may hold fewer alarms."
+            stored == alarm -> "Saved %02d:%02d %s".format(alarm.hour, alarm.minute, if (alarm.enabled) "on" else "off")
+            else -> "⚠️ Band stored something different: ${stored.describe()}"
+        }
+    }
+
+    private fun alarmOp(name: String, block: suspend () -> String) {
+        if (!client.isReady) { _alarmMessage.value = "Not connected"; return }
+        if (!isCrp) { _alarmMessage.value = "Only for CRP bands like the LC116"; return }
+        scope.launch {
+            _alarmMessage.value = "$name…"
+            _alarmMessage.value = try {
+                block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                "$name failed: ${e.message}"
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ vibration + find
+
+    fun setVibration(level: Int) {
+        if (!client.isReady || !isCrp) return
+        scope.launch {
+            runCatching {
+                client.send(CrpProtocol.setVibration(level), null)
+                delay(300)
+                val f = client.send(CrpProtocol.queryVibration(), ResponseSpec(3_000) { CrpProtocol.isVibrationReply(it) })
+                f?.let { r -> _today.update { it.copy(vibration = CrpProtocol.decodeVibration(r)) } }
+                buzz(1_500)
+            }.onFailure { log.warn("vibration: ${it.message}") }
+        }
+    }
+
+    fun findBand() {
+        if (!client.isReady || !isCrp) return
+        scope.launch { runCatching { buzz(3_500) } }
+    }
+
+    private suspend fun buzz(ms: Long) {
+        client.send(CrpProtocol.findDevice(true), null)
+        try {
+            delay(ms)
+        } finally {
+            withContext(NonCancellable) { runCatching { client.send(CrpProtocol.findDevice(false), null) } }
+        }
+    }
+
+    // ------------------------------------------------------------------ move reminder
+
+    /**
+     * Phone-driven sedentary reminder: between 09:00 and 21:00, if the band is connected and worn
+     * and fewer than 50 steps were counted in the last [HealthSettings.moveMinutes], buzz twice
+     * and post a notification. Only while the app process is alive.
+     */
+    private suspend fun moveReminderLoop() {
+        var windowStart = System.currentTimeMillis()
+        var windowSteps: Int? = null
+        while (true) {
+            delay(60_000)
+            val mins = _settings.value.moveMinutes
+            val steps = _today.value.steps?.steps
+            val hourOk = LocalTime.now(zone).hour in 9..20
+            if (mins <= 0 || !client.isReady || !isCrp || steps == null || !hourOk || _today.value.worn == false || measureJob?.isActive == true) {
+                windowStart = System.currentTimeMillis()
+                windowSteps = steps
+                continue
+            }
+            val base = windowSteps ?: steps.also { windowSteps = it }
+            if (steps - base >= HealthSettings.MOVE_MIN_STEPS || steps < base) {
+                windowStart = System.currentTimeMillis()
+                windowSteps = steps
+                continue
+            }
+            if (System.currentTimeMillis() - windowStart >= mins * 60_000L) {
+                notifier.post(Notifier.ID_MOVE, Notifier.Channel.GOALS, "Time to move", "Only ${steps - base} steps in the last $mins minutes.")
+                runCatching { buzz(1_200); delay(800); buzz(1_200) }
+                windowStart = System.currentTimeMillis()
+                windowSteps = steps
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ settings
+
+    fun updateSettings(f: (HealthSettings) -> HealthSettings) {
+        val s = f(_settings.value)
+        _settings.value = s
+        prefs.edit()
+            .putInt("h_step_goal", s.stepGoal)
+            .putBoolean("h_notify_goal", s.notifyGoal)
+            .putBoolean("h_notify_battery", s.notifyBattery)
+            .putBoolean("h_notify_wear", s.notifyWear)
+            .putBoolean("h_notify_link", s.notifyLink)
+            .putInt("h_hr_high", s.hrHigh)
+            .putInt("h_move_minutes", s.moveMinutes)
+            .putBoolean("h_auto_reconnect", s.autoReconnect)
+            .apply()
+    }
+
+    private fun loadSettings() = HealthSettings(
+        stepGoal = prefs.getInt("h_step_goal", 8000),
+        notifyGoal = prefs.getBoolean("h_notify_goal", true),
+        notifyBattery = prefs.getBoolean("h_notify_battery", true),
+        notifyWear = prefs.getBoolean("h_notify_wear", false),
+        notifyLink = prefs.getBoolean("h_notify_link", true),
+        hrHigh = prefs.getInt("h_hr_high", 0),
+        moveMinutes = prefs.getInt("h_move_minutes", 0),
+        autoReconnect = prefs.getBoolean("h_auto_reconnect", true),
+    )
+
+    fun hrDay(date: LocalDate): IntArray? = store.hrDay(date)
+
+    fun exportText(): String = store.exportText()
+
+    companion object {
+        /** The band's clock: same zone the Lab "Set time" uses. */
+        val TIME_ZONE: ZoneId = ZoneId.of("Europe/Prague")
+        private const val PREF_GOAL_DAY = "h_goal_notified_day"
+        private const val PREF_BATTERY_WARNED = "h_battery_warned"
+    }
+}

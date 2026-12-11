@@ -50,6 +50,31 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 Or copy `app-debug.apk` to the phone and open it (allow "install unknown apps" for the file
 manager you use).
 
+## The app (tabs)
+
+The app is now a small personal health app around the band, plus the original test screens:
+
+| Tab | What it does |
+|---|---|
+| **Today** | Connection + battery + wrist state, steps ring with goal, distance and kcal, last 7 days of steps, today's heart-rate log from the band (5-minute slots, tap to read a value), vibration strength, find band, next alarm, goals and notification settings, data export |
+| **Measure** | Spot measurements: heart rate (`1/9`), SpO2 (`1/11 01`) and stress (`1/14 01`), exactly as Da Halo sends them, with a progress bar, a trend line and a history you can delete from |
+| **Alarms** | The band's alarms (`9/1`): toggle on/off, edit time and days, add one; plus the phone-driven escalating wake-up (walk 20 steps to stop) |
+| **Lab** | The original Band Probe test screen with every button and the BLE log |
+
+On start the app reconnects to the band used last time (and does the key handshake). While
+connected it syncs every 15 minutes. A full sync sets the band clock and reads battery, steps
+(`FDD1`), the HR log for the last 7 days (`2/15 <day 0..6> <page 0..1>`, as Da Halo does),
+vibration level and alarms. If the band drops, the app retries with back-off unless you
+pressed Disconnect.
+
+History stays on the phone in the app's private folder (`files/health/`): `measurements.csv`,
+`steps.csv`, and one `hr/<date>.csv` per day. **Export my data** shares it as text.
+
+Notifications (local, Android 13+ asks for permission): step goal reached, band battery ≤ 20 %,
+band taken off, band disconnected, high heart rate (optional), and a move reminder that buzzes
+the band if you took fewer than 50 steps in 30–90 minutes (09–21 h, optional). **There is no
+background service yet**, so these only work while the app process is alive.
+
 ## Use
 
 1. **Force-stop Da Halo first** (Settings → Apps → Da Halo → Force stop). Only one app can

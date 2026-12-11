@@ -213,4 +213,36 @@ class CrpProtocolTest {
         assertEquals("FD DA 10 08 09 00 00 01", enc(CrpProtocol.setVibration(1)))
         assertThrows(ProtocolException::class.java) { CrpProtocol.setVibration(5) }
     }
+
+    @Test fun spo2AndStressFromCapture() {
+        // Da Halo, 2026-12-11 18:47: TX 1/11 01 -> 43 s later RX 1/11 61; TX 1/14 01 -> 31 s later RX 1/14 2D
+        assertEquals("FD DA 10 07 01 0B 01", enc(CrpProtocol.measureSpO2()))
+        assertEquals("FD DA 10 07 01 0E 01", enc(CrpProtocol.measureStress()))
+        assertEquals(97, CrpProtocol.decodeSpO2(CrpProtocol.decodeFrame(hex("FD DA 10 07 01 0B 61"))))
+        assertEquals(45, CrpProtocol.decodeStress(CrpProtocol.decodeFrame(hex("FD DA 10 07 01 0E 2D"))))
+        assertNull(CrpProtocol.decodeSpO2(CrpProtocol.decodeFrame(hex("FD DA 10 07 01 0B FF"))))
+        assertNull(CrpProtocol.decodeStress(CrpProtocol.decodeFrame(hex("FD DA 10 07 01 0E FF"))))
+        assertNull(CrpProtocol.decodeStress(CrpProtocol.decodeFrame(hex("FD DA 10 07 01 0E 00"))))
+        // A heart-rate frame is not an SpO2 value.
+        assertNull(CrpProtocol.decodeSpO2(CrpProtocol.decodeFrame(hex("FD DA 10 07 01 09 61"))))
+    }
+
+    @Test fun hrTimelinePage() {
+        val body = ByteArray(144) { i -> if (i == 0) 0x48 else if (i == 143) 0xFF.toByte() else 0 }
+        val f = Frame(15, byteArrayOf(0, 1) + body, 2)
+        val page = CrpProtocol.decodeTimingHr(f)
+        assertEquals(0, page.day)
+        assertEquals(1, page.page)
+        assertEquals(72, page.bpm[0])
+        assertEquals(0, page.bpm[143]) // 0xFF = no value
+        assertThrows(ProtocolException::class.java) { CrpProtocol.decodeTimingHr(Frame(15, byteArrayOf(0, 1, 2), 2)) }
+        // Captured 18:49: days without a log answer with just [day, page].
+        val empty = CrpProtocol.decodeTimingHr(Frame(15, byteArrayOf(3, 1), 2))
+        assertEquals(3, empty.day)
+        assertTrue(empty.bpm.all { it == 0 })
+        // Pages of the same day are told apart by the second byte.
+        val q1 = CrpProtocol.queryTimingHr(0, 1)
+        assertTrue(CrpProtocol.matches(f, q1))
+        assertFalse(CrpProtocol.matches(f, CrpProtocol.queryTimingHr(0, 0)))
+    }
 }
