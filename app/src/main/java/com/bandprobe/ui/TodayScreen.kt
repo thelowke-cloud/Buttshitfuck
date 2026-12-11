@@ -271,6 +271,9 @@ private fun SettingsCard(vm: ProbeViewModel, notificationsOk: Boolean, requestNo
         Toggle("Reconnect automatically", s.autoReconnect) { v -> vm.health.updateSettings { it.copy(autoReconnect = v) } }
         Toggle("Stay connected when the app is closed", s.background) { v -> vm.health.updateSettings { it.copy(background = v) } }
         if (s.background) Toggle("Start after the phone restarts", s.startOnBoot) { v -> vm.health.updateSettings { it.copy(startOnBoot = v) } }
+        Choice("Read the band's logs every", HealthSettings.SYNC_CHOICES, s.syncMinutes, { "$it min" }) { v ->
+            vm.health.updateSettings { it.copy(syncMinutes = v) }
+        }
         Choice("Move reminder (buzzes the band, 09–21 h)", listOf(0, 30, 45, 60, 90), s.moveMinutes, { if (it == 0) "Off" else "$it min" }) { v ->
             vm.health.updateSettings { it.copy(moveMinutes = v) }
         }

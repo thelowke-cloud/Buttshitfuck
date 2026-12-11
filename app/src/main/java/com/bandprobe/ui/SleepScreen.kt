@@ -175,7 +175,7 @@ private fun NightView(vm: ProbeViewModel, date: LocalDate, reloadKey: Any?) {
                 )
                 else -> Text(
                     "No data for this night. Wear the band to bed: it logs by itself, and the app reads the logs " +
-                        "when it syncs (on connect and every 15 min while connected).",
+                        "when it syncs (on connect and every few minutes while connected).",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

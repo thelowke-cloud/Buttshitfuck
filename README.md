@@ -63,7 +63,8 @@ The app is now a small personal health app around the band, plus the original te
 | **Lab** | The original Band Probe test screen with every button and the BLE log |
 
 On start the app reconnects to the band used last time (and does the key handshake). While
-connected it syncs every 15 minutes. A full sync sets the band clock and reads battery, steps
+connected it does a quick sync every 5 minutes (Settings: 5/10/15/30), which reads only the
+newest page of today's logs, since the band fills them in 5-minute steps. A full sync sets the band clock and reads battery, steps
 (`FDD1`), the HR log for the last 7 days (`2/15 <day 0..6> <page 0..1>`, as Da Halo does),
 vibration level and alarms. If the band drops, the app retries with back-off unless you
 pressed Disconnect.

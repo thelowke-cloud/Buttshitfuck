@@ -91,9 +91,12 @@ data class HealthSettings(
     val background: Boolean = true,
     /** Start that service after the phone reboots. */
     val startOnBoot: Boolean = true,
+    /** Minutes between background syncs while connected. The band's logs fill every 5 min. */
+    val syncMinutes: Int = 5,
 ) {
     companion object {
         const val MOVE_MIN_STEPS = 50
+        val SYNC_CHOICES = listOf(5, 10, 15, 30)
     }
 }
 
@@ -242,11 +245,16 @@ class HealthController(
     /** Called by the hub once the link is up and the key handshake is done. */
     fun onConnected() {
         sync()
+        startPeriodic()
+    }
+
+    /** Quick sync every [HealthSettings.syncMinutes] while connected. Restarted when that setting changes. */
+    private fun startPeriodic() {
         periodicJob?.cancel()
         periodicJob = scope.launch {
             while (true) {
-                delay(15 * 60_000L)
-                if (client.isReady) doSync(full = false)
+                delay(_settings.value.syncMinutes * 60_000L)
+                if (client.isReady && syncJob?.isActive != true) doSync(full = false)
             }
         }
     }
@@ -298,7 +306,7 @@ class HealthController(
             // part of last night is complete (sleep uses 20:00–12:00).
             for (day in 0..(if (full) 6 else 1)) {
                 if (day > 0 && store.isComplete(null, today.minusDays(day.toLong()), zone)) continue
-                step(if (day == 0) "Heart-rate log" else "Heart-rate log, $day day(s) ago") { fetchHrDay(day) }
+                step(if (day == 0) "Heart-rate log" else "Heart-rate log, $day day(s) ago") { fetchHrDay(day, pagesFor(day, full, 2)) }
             }
             // Logs Da Halo reads whose meaning is still being worked out: stored raw.
             for (day in 0..(if (full) 6 else 1)) {
@@ -306,7 +314,7 @@ class HealthController(
                 val ago = if (day == 0) "" else ", $day day(s) ago"
                 for (kind in DayLog.entries) {
                     if (day > 0 && store.isComplete(kind, date, zone)) continue
-                    step("${kind.title}$ago") { fetchLog(kind, day, date) }
+                    step("${kind.title}$ago") { fetchLog(kind, day, date, pagesFor(day, full, kind.pages)) }
                 }
             }
             step("Sleep") { fetchSleepRaw() }
@@ -332,14 +340,15 @@ class HealthController(
     }
 
     /** One day of a raw log. Stops at the first header-only page: the band has no log that day. */
-    private suspend fun fetchLog(kind: DayLog, day: Int, date: LocalDate) {
+    private suspend fun fetchLog(kind: DayLog, day: Int, date: LocalDate, wanted: IntRange) {
         val values = IntArray(kind.slots)
         when (kind) {
             DayLog.HRV, DayLog.MINUTES -> {
-                val pages = if (kind == DayLog.HRV) 4 else 8
+                val pages = kind.pages
                 val size = kind.slots / pages
                 val cmd = if (kind == DayLog.HRV) CrpCmd.QUERY_TIMING_HRV else CrpCmd.QUERY_MINUTES
                 for (page in 0 until pages) {
+                    if (page !in wanted) continue
                     val q = if (kind == DayLog.HRV) CrpProtocol.queryHrvLog(day, page) else CrpProtocol.queryMinuteLog(day, page)
                     val f = client.send(q, ResponseSpec.crp(q, 6_000)) ?: throw BandException("no reply")
                     val body = CrpProtocol.decodeLogPage(f, cmd, 2, size).body ?: return
@@ -371,11 +380,23 @@ class HealthController(
         }
     }
 
-    private suspend fun fetchHrDay(day: Int) {
+    /**
+     * Which pages of a paged day log to read. The quick sync of today only reads the page that
+     * holds "now" (and the one before it just after a page boundary): the older pages can't
+     * change, and that makes a 5-minute sync cheap. [pages] = 1 for the unpaged logs.
+     */
+    private fun pagesFor(day: Int, full: Boolean, pages: Int): IntRange {
+        if (full || day != 0 || pages <= 1) return 0 until pages
+        val now = LocalTime.now(zone)
+        return recentPages(now.hour * 60 + now.minute, pages)
+    }
+
+    private suspend fun fetchHrDay(day: Int, wanted: IntRange) {
         val date = LocalDate.now(zone).minusDays(day.toLong())
         val slots = IntArray(HealthStore.SLOTS_PER_DAY)
         var any = false
         for (page in 0..1) {
+            if (page !in wanted) continue
             val q = CrpProtocol.queryTimingHr(day, page)
             val f = client.send(q, ResponseSpec.crp(q, 6_000)) ?: throw BandException("no 2/15 reply")
             val p = CrpProtocol.decodeTimingHr(f)
@@ -629,8 +650,10 @@ class HealthController(
     // ------------------------------------------------------------------ settings
 
     fun updateSettings(f: (HealthSettings) -> HealthSettings) {
-        val s = f(_settings.value)
+        val old = _settings.value
+        val s = f(old)
         _settings.value = s
+        if (s.syncMinutes != old.syncMinutes && periodicJob?.isActive == true) startPeriodic()
         prefs.edit()
             .putInt("h_step_goal", s.stepGoal)
             .putBoolean("h_notify_goal", s.notifyGoal)
@@ -639,6 +662,7 @@ class HealthController(
             .putBoolean("h_notify_link", s.notifyLink)
             .putInt("h_hr_high", s.hrHigh)
             .putInt("h_move_minutes", s.moveMinutes)
+            .putInt("h_sync_minutes", s.syncMinutes)
             .putBoolean("h_auto_reconnect", s.autoReconnect)
             .putBoolean("h_background", s.background)
             .putBoolean("h_start_on_boot", s.startOnBoot)
@@ -656,6 +680,7 @@ class HealthController(
         autoReconnect = prefs.getBoolean("h_auto_reconnect", true),
         background = prefs.getBoolean("h_background", true),
         startOnBoot = prefs.getBoolean("h_start_on_boot", true),
+        syncMinutes = prefs.getInt("h_sync_minutes", 5).takeIf { it in HealthSettings.SYNC_CHOICES } ?: 5,
     )
 
     fun hrDay(date: LocalDate): IntArray? = store.hrDay(date)
@@ -668,5 +693,13 @@ class HealthController(
         private const val PREF_GOAL_DAY = "h_goal_notified_day"
         private const val PREF_BATTERY_WARNED = "h_battery_warned"
         private const val PREF_FEATURES = "h_features_2_29"
+
+        /** The page of a day log (split into [pages] equal pages) holding [minuteOfDay], plus the previous one for 15 min after a boundary. */
+        fun recentPages(minuteOfDay: Int, pages: Int): IntRange {
+            val per = 1440 / pages
+            val cur = (minuteOfDay / per).coerceIn(0, pages - 1)
+            val from = if (cur > 0 && minuteOfDay % per < 15) cur - 1 else cur
+            return from..cur
+        }
     }
 }

@@ -108,4 +108,15 @@ class SleepTest {
         assertEquals(java.time.LocalTime.of(23, 30), SleepEstimator.averageTime(listOf(180, 240)))
         assertEquals("7 h 05 min", SleepEstimator.formatMinutes(425))
     }
+
+    @Test fun quickSyncReadsOnlyTheNewestPage() {
+        // Minute log: 8 pages of 3 h. 13:40 is in page 4 (12:00–15:00).
+        assertEquals(4..4, HealthController.recentPages(13 * 60 + 40, 8))
+        // 12:05: page 4 just started, so page 3 (09:00–12:00) is read too.
+        assertEquals(3..4, HealthController.recentPages(12 * 60 + 5, 8))
+        // Just after midnight there is no earlier page today.
+        assertEquals(0..0, HealthController.recentPages(3, 8))
+        // HR log: 2 pages of 12 h.
+        assertEquals(1..1, HealthController.recentPages(23 * 60 + 59, 2))
+    }
 }
