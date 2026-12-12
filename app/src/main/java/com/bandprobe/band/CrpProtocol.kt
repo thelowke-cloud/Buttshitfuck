@@ -84,7 +84,9 @@ object CrpCmd {
     const val GROUP_SLEEP7 = 7
     const val SLEEP_LIST = 4               // 7/4   -> 30 x u32 sleep start times, newest last (pushed by the band when a sleep ends)
     const val SLEEP_7_7 = 7                // 7/7   -> [u32 ?] [u32 start] [u32 end] [u8 ?]: the latest sleep
-    const val SLEEP_7_8 = 8                // 7/8   (40 B, zeros so far: stage details?)
+    const val SLEEP_7_8 = 8                // 7/8   (40 B, zeros so far)
+    const val SLEEP_SUMMARY = 5            // 7/5   [slot] -> [slot, 01, u32 start, u32 end, f32 minutes asleep, f32 efficiency, ...]
+    const val SLEEP_STAGES = 6             // 7/6   [slot] -> [slot, (stage, hour, minute)*]
 
     const val VIBRATION = 0                // 9/0   [01] query -> [01, level]; [00, level] set
     const val VIB_OP_SET = 0
@@ -135,6 +137,8 @@ object CrpCmd {
         GROUP_SLEEP7 to SLEEP_LIST,
         GROUP_SLEEP7 to SLEEP_7_7,
         GROUP_SLEEP7 to SLEEP_7_8,
+        GROUP_SLEEP7 to SLEEP_SUMMARY,
+        GROUP_SLEEP7 to SLEEP_STAGES,
     )
 
     private val names = mapOf(
@@ -150,7 +154,7 @@ object CrpCmd {
         (1 to 41) to "BIND_KEY", (9 to 0) to "VIBRATION", (9 to 1) to "ALARM", (9 to 2) to "FIND_DEVICE",
         (1 to 4) to "SEDENTARY", (2 to 4) to "Q_SEDENTARY", (1 to 5) to "HR_ALERT", (2 to 5) to "Q_HR_ALERT",
         (2 to 13) to "Q_DAY_SUMMARY?", (2 to 18) to "Q_HALF_HOURS?", (2 to 19) to "Q_MINUTES?", (2 to 29) to "Q_FEATURES?",
-        (7 to 4) to "SLEEP_LIST?", (7 to 7) to "SLEEP_7_7?", (7 to 8) to "SLEEP_7_8?",
+        (7 to 4) to "SLEEP_LIST", (7 to 5) to "SLEEP_SUMMARY", (7 to 6) to "SLEEP_STAGES", (7 to 7) to "SLEEP_LATEST", (7 to 8) to "SLEEP_7_8?",
     )
 
     fun name(group: Int, cmd: Int): String = names[group to cmd] ?: "?"
@@ -302,12 +306,20 @@ object CrpProtocol {
         (b[i].toLong() and 0xFF) or ((b[i + 1].toLong() and 0xFF) shl 8) or ((b[i + 2].toLong() and 0xFF) shl 16) or ((b[i + 3].toLong() and 0xFF) shl 24)
 
     /** The band's own sleep session (7/7), first seen 12 Dec after a night: start and end of the sleep. */
-    data class BandSleep(val start: LocalDateTime, val end: LocalDateTime)
+    data class BandSleep(
+        val start: LocalDateTime,
+        val end: LocalDateTime,
+        /** From 7/5, when read: minutes asleep and efficiency in %. */
+        val asleepMin: Int? = null,
+        val efficiency: Int? = null,
+        /** From 7/6, when read: the stages, start to end. */
+        val blocks: List<SleepBlock> = emptyList(),
+    )
 
     /**
      * 7/7 reply, 13 bytes: [u32 ? (0)] [u32 start] [u32 end] [u8 ? (0)], times as in [bandTime].
      * All zeros until the band has recorded a night. It filled in when the sleep ended
-     * (00:09 -> 09:30, matching the minute log: still from 00:09, moving from 09:28).
+     * (start and end matched the per-minute log to within 2 minutes).
      */
     fun decodeSleepSession(payload: ByteArray): BandSleep? {
         if (payload.size != 13) return null
@@ -320,6 +332,70 @@ object CrpProtocol {
     /** 7/4 reply: 30 x u32 slots, sleep start times, newest last; 0 = empty. */
     fun decodeSleepStarts(payload: ByteArray): List<LocalDateTime> =
         (0 until payload.size / 4).map { u32(payload, it * 4) }.filter { it != 0L }.map(::bandTime)
+
+    /** Slot numbers of the 7/4 list that hold a sleep, with their start times. */
+    fun sleepSlots(payload: ByteArray): List<Pair<Int, LocalDateTime>> =
+        (0 until payload.size / 4).mapNotNull { i -> u32(payload, i * 4).takeIf { it != 0L }?.let { i to bandTime(it) } }
+
+    /** 7/5 [slot]: Da Halo asks it with the 7/4 slot of the night (0x1D = 29, the newest). */
+    fun querySleepSummary(slot: Int): Command {
+        require(slot in 0..29)
+        return Command(CrpCmd.SLEEP_SUMMARY, byteArrayOf(slot.toByte()), "SLEEP summary slot $slot", CrpCmd.GROUP_SLEEP7)
+    }
+
+    /** 7/6 [slot]: the stages of that night. */
+    fun querySleepStages(slot: Int): Command {
+        require(slot in 0..29)
+        return Command(CrpCmd.SLEEP_STAGES, byteArrayOf(slot.toByte()), "SLEEP stages slot $slot", CrpCmd.GROUP_SLEEP7)
+    }
+
+    data class SleepSummary(val slot: Int, val start: LocalDateTime, val end: LocalDateTime, val asleepMin: Int, val efficiency: Int)
+
+    /**
+     * 7/5 reply, 22 bytes: [slot] [01] [u32 start] [u32 end] [f32 LE minutes asleep] [f32 LE efficiency 0..1] [4 x 00].
+     * Confirmed on the first capture: efficiency = asleep / (end - start).
+     */
+    fun decodeSleepSummary(payload: ByteArray): SleepSummary? {
+        if (payload.size < 18) return null
+        val start = u32(payload, 2)
+        val end = u32(payload, 6)
+        if (start == 0L || end <= start || end - start > 20 * 3600) return null
+        val asleep = java.lang.Float.intBitsToFloat(u32(payload, 10).toInt())
+        val eff = java.lang.Float.intBitsToFloat(u32(payload, 14).toInt())
+        return SleepSummary(
+            payload[0].toInt() and 0xFF, bandTime(start), bandTime(end),
+            asleep.takeIf { it.isFinite() && it >= 0 }?.toInt() ?: 0,
+            (eff.takeIf { it.isFinite() } ?: 0f).times(100).let { kotlin.math.round(it).toInt() }.coerceIn(0, 100),
+        )
+    }
+
+    /**
+     * 7/6 reply: [slot] then (stage, hour, minute) triples. Each stage starts at that clock time
+     * and lasts until the next; the last entry (awake) is the end. Stage codes as in Gadgetbridge's
+     * Moyoung driver: 0 awake, 1 light, 2 deep, 3 REM. Times are walked forward from [start]
+     * (they pass midnight). Null if the shape is wrong.
+     */
+    fun decodeSleepStages(payload: ByteArray, start: LocalDateTime, end: LocalDateTime): List<SleepBlock>? {
+        if (payload.size < 4 || (payload.size - 1) % 3 != 0) return null
+        val entries = mutableListOf<Pair<SleepStage, LocalDateTime>>()
+        var t = start.withSecond(0)
+        for (i in 1 until payload.size step 3) {
+            val code = payload[i].toInt() and 0xFF
+            val h = payload[i + 1].toInt() and 0xFF
+            val m = payload[i + 2].toInt() and 0xFF
+            if (h > 23 || m > 59) return null
+            var at = t.toLocalDate().atTime(h, m)
+            if (at.isBefore(t)) at = at.plusDays(1)
+            if (java.time.Duration.between(start, at).toHours() > 20) return null
+            entries += SleepStage.of(code) to at
+            t = at
+        }
+        val blocks = entries.zipWithNext { (stage, from), (_, to) -> SleepBlock(stage, from, to) }.toMutableList()
+        // The last entry marks the end; if the band's end is later, the last stage runs to it.
+        val last = entries.last()
+        if (last.first != SleepStage.AWAKE && end.isAfter(last.second)) blocks += SleepBlock(last.first, last.second, end)
+        return blocks.filter { it.end.isAfter(it.start) }
+    }
 
     fun queryTimingHrState() = Command(CrpCmd.QUERY_TIMING_HR_STATE, ByteArray(0), "HR monitor interval?", CrpCmd.GROUP_HISTORY)
     fun querySupportSpO2() = Command(CrpCmd.QUERY_SUPPORT_SPO2, ByteArray(0), "SpO2 support?", CrpCmd.GROUP_HISTORY)
@@ -335,6 +411,10 @@ object CrpProtocol {
     /** Reply matcher: same group/cmd; for day-indexed queries the first payload byte echoes the day. */
     fun matches(reply: Frame, request: Command): Boolean {
         if (reply.group != request.group || reply.cmd != request.cmd) return false
+        // 7/5 and 7/6 echo the slot they were asked for.
+        if (request.group == CrpCmd.GROUP_SLEEP7 && request.cmd in setOf(CrpCmd.SLEEP_SUMMARY, CrpCmd.SLEEP_STAGES)) {
+            return reply.payload.isNotEmpty() && reply.payload[0] == request.payload[0]
+        }
         val dayIndexed = request.group == CrpCmd.GROUP_HISTORY && request.cmd in DAY_INDEXED
         if (!dayIndexed) return true
         if (reply.payload.isEmpty() || reply.payload[0] != request.payload[0]) return false

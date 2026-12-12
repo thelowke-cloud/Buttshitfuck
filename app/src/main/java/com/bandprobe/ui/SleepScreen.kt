@@ -60,7 +60,7 @@ import java.time.format.DateTimeFormatter
 
 enum class SleepMode(val label: String, val nights: Int) { DAY("Day", 1), WEEK("Week", 7), MONTH("Month", 30) }
 
-private enum class NightChart(val label: String) { ACTIVITY("Activity"), HR("Heart rate"), HRV("HRV") }
+private enum class NightChart(val label: String) { STAGES("Stages"), ACTIVITY("Activity"), HR("Heart rate"), HRV("HRV") }
 
 private const val NIGHT_START = 20 * 60
 private val HM = DateTimeFormatter.ofPattern("HH:mm")
@@ -142,7 +142,9 @@ private fun NightView(vm: ProbeViewModel, date: LocalDate, reloadKey: Any?) {
         HealthCard("") { Text("Loading…", color = MaterialTheme.colorScheme.onSurfaceVariant) }
         return
     }
-    var chart by rememberSaveable { mutableStateOf(NightChart.ACTIVITY) }
+    var picked by rememberSaveable { mutableStateOf<NightChart?>(null) }
+    val charts = NightChart.entries.filter { it != NightChart.STAGES || est?.hasStages == true }
+    val chart = picked?.takeIf { it in charts } ?: charts.first()
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         HealthCard("") {
             Text("Time asleep", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -153,7 +155,11 @@ private fun NightView(vm: ProbeViewModel, date: LocalDate, reloadKey: Any?) {
             )
             when {
                 est != null -> {
-                    Text(
+                    if (est.latencyMin != null) Text(
+                        "In bed ${night.timeAt(est.onset).format(HM)}  ·  fell asleep ${night.timeAt(est.onset + est.latencyMin).format(HM)}  ·  " +
+                            "woke up ${night.timeAt(est.wake).format(HM)}  (from the band)",
+                        style = MaterialTheme.typography.bodyMedium,
+                    ) else Text(
                         "Fell asleep ${night.timeAt(est.onset).format(HM)}  ·  " +
                             (if (est.ongoing) "still asleep? (latest data ${night.timeAt(est.wake).format(HM)})" else "woke up ${night.timeAt(est.wake).format(HM)}") +
                             (if (est.fromBand) "  (from the band)" else "  (estimate)"),
@@ -163,6 +169,7 @@ private fun NightView(vm: ProbeViewModel, date: LocalDate, reloadKey: Any?) {
                         listOf(
                             "Time in bed" to SleepEstimator.formatMinutes(est.inBedMin),
                             "Awake" to "${est.awakeMin} min",
+                            "Fell asleep after" to (est.latencyMin?.let { "$it min" } ?: "--"),
                             "Sleep efficiency" to "${est.efficiency} %",
                             "Lowest heart rate" to (est.lowestHr?.let { "$it bpm" } ?: "--"),
                             "Average heart rate" to (est.avgHr?.let { "$it bpm" } ?: "--"),
@@ -185,12 +192,39 @@ private fun NightView(vm: ProbeViewModel, date: LocalDate, reloadKey: Any?) {
         }
         HealthCard("") {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                NightChart.entries.forEach { c -> FilterChip(selected = chart == c, onClick = { chart = c }, label = { Text(c.label) }) }
+                charts.forEach { c -> FilterChip(selected = chart == c, onClick = { picked = c }, label = { Text(c.label) }) }
             }
             when (chart) {
+                NightChart.STAGES -> if (est != null) SleepTimeline(
+                    com.bandprobe.band.SleepSession("band", night.timeAt(est.onset), night.timeAt(est.wake), est.blocks, false, emptyList()),
+                )
                 NightChart.ACTIVITY -> NightActivityChart(night.minutes, est)
                 NightChart.HR -> DayLineChart(night.hr, "bpm", startMinute = NIGHT_START, spanMinutes = NIGHT_MINUTES, emptyText = "No heart-rate log for this night.")
-                NightChart.HRV -> DayLineChart(night.hrv, "", startMinute = NIGHT_START, spanMinutes = NIGHT_MINUTES, emptyText = "No HRV log for this night.")
+                NightChart.HRV -> DayLineChart(night.hrv, "ms", startMinute = NIGHT_START, spanMinutes = NIGHT_MINUTES, emptyText = "No HRV log for this night.")
+            }
+        }
+        if (est?.hasStages == true) SleepRatioCard(est)
+    }
+}
+
+/** Minutes and share of each stage, like Da Halo's "Sleep Ratio". */
+@Composable
+private fun SleepRatioCard(est: SleepEstimate) {
+    val mins = est.stageMinutes()
+    val total = mins.values.sum().coerceAtLeast(1)
+    HealthCard("Sleep ratio") {
+        mins.forEach { (stage, m) ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(stage.label.replaceFirstChar { it.uppercase() }, modifier = Modifier.width(64.dp), style = MaterialTheme.typography.bodyMedium)
+                Box(Modifier.weight(1f).height(10.dp).clip(RoundedCornerShape(5.dp)).background(MaterialTheme.colorScheme.surfaceVariant)) {
+                    Box(Modifier.fillMaxWidth(m.toFloat() / total).height(10.dp).clip(RoundedCornerShape(5.dp)).background(stageColor(stage)))
+                }
+                Text(
+                    "  %d h %02d min · %d %%".format(m / 60, m % 60, m * 100 / total),
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.width(128.dp),
+                    textAlign = androidx.compose.ui.text.style.TextAlign.End,
+                )
             }
         }
     }
@@ -401,6 +435,7 @@ private fun SleepWindows(list: List<Pair<LocalDate, SleepEstimate?>>, open: (Loc
 private fun StagesCard(vm: ProbeViewModel, reloadKey: Any?) {
     val raw by produceState<List<String>>(emptyList(), reloadKey) { value = withContext(Dispatchers.IO) { vm.health.sleepRaw() } }
     val sessions by produceState(emptyList<com.bandprobe.band.CrpProtocol.BandSleep>(), reloadKey) { value = withContext(Dispatchers.IO) { vm.health.bandSleeps() } }
+    if (sessions.any { it.blocks.isNotEmpty() }) return
     HealthCard("Sleep stages (awake · REM · light · deep)") {
         val last = sessions.lastOrNull()
         Text(

@@ -124,6 +124,22 @@ class HealthStore(private val dir: File) {
         return Instant.ofEpochMilli(f.lastModified()).atZone(zone).toLocalDate().isAfter(date)
     }
 
+    /**
+     * The band's full record of one night: 7/5 and 7/6 replies (hex), one line per night,
+     * "start|summary|stages". A night read again replaces its line.
+     */
+    @Synchronized
+    fun saveBandSleep(start: java.time.LocalDateTime, summaryHex: String, stagesHex: String) {
+        val f = File(dir, "band_sleep.txt")
+        val key = start.toString()
+        val keep = if (f.exists()) f.readLines().filter { it.isNotBlank() && it.substringBefore('|') != key } else emptyList()
+        dir.mkdirs()
+        f.writeText((keep + "$key|$summaryHex|$stagesHex").joinToString("\n", postfix = "\n"))
+    }
+
+    @Synchronized
+    fun bandSleepLines(): List<String> = File(dir, "band_sleep.txt").let { if (it.exists()) it.readLines().filter { l -> l.isNotBlank() } else emptyList() }
+
     /** Keeps every non-empty sleep reply until the format is decoded. Skips exact repeats. */
     @Synchronized
     fun addSleepRaw(at: Instant, label: String, hex: String) {

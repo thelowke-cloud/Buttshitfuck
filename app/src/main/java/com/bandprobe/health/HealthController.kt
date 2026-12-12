@@ -165,7 +165,24 @@ class HealthController(
     fun night(date: LocalDate): Night = Night.of(date, { store.log(DayLog.MINUTES, it) }, store::hrDay, { store.log(DayLog.HRV, it) }, bandSleeps())
 
     /** Every sleep the band reported (7/7 replies kept in sleep_raw.txt), oldest first, no repeats. */
-    fun bandSleeps(): List<CrpProtocol.BandSleep> =
+    fun bandSleeps(): List<CrpProtocol.BandSleep> {
+        val full = store.bandSleepLines().mapNotNull(::decodeBandSleepLine)
+        val starts = full.map { it.start }.toSet()
+        return (full + latestOnly().filter { it.start !in starts }).sortedBy { it.start }
+    }
+
+    private fun decodeBandSleepLine(line: String): CrpProtocol.BandSleep? {
+        val p = line.split('|')
+        if (p.size != 3) return null
+        val sum = CrpProtocol.decodeSleepSummary(p[1].hexOrNull() ?: return null) ?: return null
+        val blocks = p[2].hexOrNull()?.let { CrpProtocol.decodeSleepStages(it, sum.start, sum.end) } ?: emptyList()
+        return CrpProtocol.BandSleep(sum.start, sum.end, sum.asleepMin, sum.efficiency, blocks)
+    }
+
+    private fun String.hexOrNull(): ByteArray? = runCatching { trim().split(' ').map { it.toInt(16).toByte() }.toByteArray() }.getOrNull()
+
+    /** 7/7 replies: start and end only. */
+    private fun latestOnly(): List<CrpProtocol.BandSleep> =
         store.sleepRaw().mapNotNull { line ->
             val p = line.split(' ', limit = 3)
             if (p.size < 3 || p[1] != "7/7") return@mapNotNull null
@@ -253,6 +270,10 @@ class HealthController(
                 val f = inc.frame
                 CrpProtocol.decodeWearState(f)?.let { onWear(it) }
                 CrpProtocol.decodeHeartRate(f)?.let { hrFinalAt = System.currentTimeMillis(); onLiveBpm(it) }
+                // The band pushes its sleep list (7/4) by itself when a sleep ends: read it now.
+                if (!inc.solicited && f.group == CrpCmd.GROUP_SLEEP7 && f.cmd == CrpCmd.SLEEP_LIST && f.payload.any { it.toInt() != 0 }) {
+                    scope.launch { delay(3_000); sync() }
+                }
             }
         }
         scope.launch { moveReminderLoop() }
@@ -461,12 +482,29 @@ class HealthController(
         if (values.any { it != 0 }) store.saveLog(kind, date, values)
     }
 
-    /** 7/4, 7/7, 7/8 as Da Halo polls them; any reply that isn't all zeros is kept for decoding. */
+    /**
+     * 7/4, 7/7, 7/8 as Da Halo polls them (non-empty replies kept raw), then for every night in
+     * the 7/4 list that isn't stored yet its summary (7/5 slot) and stages (7/6 slot), the way Da
+     * Halo reads them.
+     */
     private suspend fun fetchSleepRaw() {
+        var list: ByteArray? = null
         for (c in listOf(CrpCmd.SLEEP_LIST, CrpCmd.SLEEP_7_7, CrpCmd.SLEEP_7_8)) {
             val q = CrpProtocol.querySleep7(c)
             val f = client.send(q, ResponseSpec.crp(q, 5_000)) ?: continue
+            if (c == CrpCmd.SLEEP_LIST) list = f.payload
             if (f.payload.any { it.toInt() != 0 }) store.addSleepRaw(Instant.now(), "7/$c", f.payload.toHex())
+        }
+        val have = store.bandSleepLines().map { it.substringBefore('|') }.toSet()
+        for ((slot, start) in CrpProtocol.sleepSlots(list ?: return)) {
+            if (start.toString() in have) continue
+            val q5 = CrpProtocol.querySleepSummary(slot)
+            val sum = client.send(q5, ResponseSpec.crp(q5, 5_000)) ?: continue
+            val decoded = CrpProtocol.decodeSleepSummary(sum.payload) ?: continue
+            if (decoded.start != start) { log.warn("7/5 slot $slot: start ${decoded.start} != list $start"); continue }
+            val q6 = CrpProtocol.querySleepStages(slot)
+            val stages = client.send(q6, ResponseSpec.crp(q6, 5_000)) ?: continue
+            store.saveBandSleep(start, sum.payload.toHex(), stages.payload.toHex())
         }
     }
 

@@ -361,4 +361,45 @@ class CrpProtocolTest {
         val body = byteArrayOf(0x27, 0, 0x34, 0, 0x2C, 0x01, 0, 0)
         assertEquals(listOf(39, 52, 300, 0), CrpProtocol.decodeU16Le(body).toList())
     }
+
+    private fun f32(v: Float) = le32(java.lang.Float.floatToIntBits(v).toLong() and 0xFFFFFFFFL)
+
+    @Test fun sleepSummaryAndStageQueriesCarryTheSlot() {
+        assertEquals("FD DA 10 07 07 05 1D", enc(CrpProtocol.querySleepSummary(29)))
+        assertEquals("FD DA 10 07 07 06 1D", enc(CrpProtocol.querySleepStages(29)))
+        assertThrows(IllegalArgumentException::class.java) { CrpProtocol.querySleepStages(30) }
+    }
+
+    @Test fun sleepSummaryHasMinutesAsleepAndEfficiency() {
+        val start = LocalDateTime.of(2026, 1, 5, 23, 40)
+        val end = LocalDateTime.of(2026, 1, 6, 6, 50)                       // 430 min in bed
+        val p = byteArrayOf(0x1D, 1) + le32(bandTs(start)) + le32(bandTs(end)) + f32(400f) + f32(400f / 430f) + ByteArray(4)
+        assertEquals(22, p.size)
+        assertEquals(CrpProtocol.SleepSummary(29, start, end, 400, 93), CrpProtocol.decodeSleepSummary(p))
+        assertNull(CrpProtocol.decodeSleepSummary(ByteArray(22)))
+    }
+
+    @Test fun sleepStagesAreTransitionsAcrossMidnight() {
+        val start = LocalDateTime.of(2026, 1, 5, 23, 40)
+        val end = LocalDateTime.of(2026, 1, 6, 6, 50)
+        val p = byteArrayOf(0x1D, 0, 23, 40, 1, 23, 55, 2, 0, 30, 3, 2, 0, 1, 2, 40, 0, 6, 50)
+        val b = CrpProtocol.decodeSleepStages(p, start, end)!!
+        assertEquals(listOf(SleepStage.AWAKE, SleepStage.LIGHT, SleepStage.DEEP, SleepStage.REM, SleepStage.LIGHT), b.map { it.stage })
+        assertEquals(LocalDateTime.of(2026, 1, 6, 0, 30), b[2].start)
+        assertEquals(end, b.last().end)
+        assertEquals(15L, b[0].duration.toMinutes())
+        assertNull(CrpProtocol.decodeSleepStages(byteArrayOf(0x1D, 1, 25, 0), start, end))   // hour 25
+        assertNull(CrpProtocol.decodeSleepStages(byteArrayOf(0x1D, 1, 2), start, end))       // not triples
+    }
+
+    @Test fun sleepReplyMustEchoTheSlot() {
+        val q = CrpProtocol.querySleepStages(29)
+        assertTrue(CrpProtocol.matches(Frame(CrpCmd.SLEEP_STAGES, byteArrayOf(29, 0, 23, 40), CrpCmd.GROUP_SLEEP7), q))
+        assertFalse(CrpProtocol.matches(Frame(CrpCmd.SLEEP_STAGES, byteArrayOf(28, 0, 23, 40), CrpCmd.GROUP_SLEEP7), q))
+    }
+
+    @Test fun sleepSlotsListTheFilledOnes() {
+        val t = LocalDateTime.of(2026, 1, 5, 23, 40)
+        assertEquals(listOf(29 to t), CrpProtocol.sleepSlots(ByteArray(116) + le32(bandTs(t))))
+    }
 }

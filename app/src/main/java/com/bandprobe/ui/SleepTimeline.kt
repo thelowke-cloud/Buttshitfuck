@@ -23,7 +23,7 @@ import com.bandprobe.band.SleepSession
 import com.bandprobe.band.SleepStage
 import java.time.Duration
 
-private fun stageColor(s: SleepStage) = when (s) {
+fun stageColor(s: SleepStage) = when (s) {
     SleepStage.DEEP -> Color(0xFF1A237E)
     SleepStage.LIGHT -> Color(0xFF64B5F6)
     SleepStage.REM -> Color(0xFF8E24AA)

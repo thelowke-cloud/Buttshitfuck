@@ -1,6 +1,8 @@
 package com.bandprobe.health
 
 import com.bandprobe.band.CrpProtocol
+import com.bandprobe.band.SleepBlock
+import com.bandprobe.band.SleepStage
 import java.time.Duration
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -92,9 +94,22 @@ data class SleepEstimate(
     val lowestHr: Int?,
     val avgHr: Int?,
     val avgHrv: Int?,
+    /** The band's stages (awake/light/deep/REM), when it sent them. */
+    val blocks: List<SleepBlock> = emptyList(),
+    /** Minutes from going to bed to the first sleep stage, when stages are known. */
+    val latencyMin: Int? = null,
+    /** The band's own efficiency figure, when it sent one. */
+    val bandEfficiency: Int? = null,
 ) {
     val inBedMin: Int get() = wake - onset
-    val efficiency: Int get() = if (inBedMin == 0) 0 else asleepMin * 100 / inBedMin
+    val efficiency: Int get() = bandEfficiency ?: if (inBedMin == 0) 0 else asleepMin * 100 / inBedMin
+    val hasStages: Boolean get() = blocks.isNotEmpty()
+
+    /** Minutes per stage, in the order Da Halo lists them. */
+    fun stageMinutes(): Map<SleepStage, Int> =
+        listOf(SleepStage.AWAKE, SleepStage.REM, SleepStage.LIGHT, SleepStage.DEEP).associateWith { st ->
+            blocks.filter { it.stage == st }.sumOf { it.duration.toMinutes().toInt() }
+        }
 }
 
 object SleepEstimator {
@@ -170,6 +185,23 @@ object SleepEstimator {
     private fun fromBand(night: Night, b: CrpProtocol.BandSleep, s: BooleanArray): SleepEstimate {
         val on = Duration.between(night.start, b.start).toMinutes().toInt().coerceIn(0, NIGHT_MINUTES)
         val off = Duration.between(night.start, b.end).toMinutes().toInt().coerceIn(on, NIGHT_MINUTES)
+        if (b.blocks.isNotEmpty()) {
+            val awake = b.blocks.filter { it.stage == SleepStage.AWAKE }.sumOf { it.duration.toMinutes().toInt() }
+            val firstSleep = b.blocks.firstOrNull { it.stage != SleepStage.AWAKE }?.start
+            val hrIn = slotsIn(night.hr, on, off).filter { it > 0 }
+            val hrvIn = slotsIn(night.hrv, on, off).filter { it > 0 }
+            return SleepEstimate(
+                onset = on, wake = off,
+                asleepMin = b.asleepMin ?: ((off - on) - awake), awakeMin = awake,
+                fromBand = true, ongoing = false,
+                lowestHr = hrIn.minOrNull(),
+                avgHr = hrIn.takeIf { it.isNotEmpty() }?.average()?.toInt(),
+                avgHrv = hrvIn.takeIf { it.isNotEmpty() }?.average()?.toInt(),
+                blocks = b.blocks,
+                latencyMin = firstSleep?.let { Duration.between(b.start, it).toMinutes().toInt() },
+                bandEfficiency = b.efficiency,
+            )
+        }
         val awake = (on until off).count { !s[it] && night.minutes[it] != 0 }
         val hrIn = slotsIn(night.hr, on, off).filter { it > 0 }
         val hrvIn = slotsIn(night.hrv, on, off).filter { it > 0 }

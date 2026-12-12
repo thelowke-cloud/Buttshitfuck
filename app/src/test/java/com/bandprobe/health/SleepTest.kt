@@ -146,4 +146,22 @@ class SleepTest {
         assertEquals(rec, Night.of(date, none, none, none, listOf(rec)).band)
         assertNull(Night.of(date.plusDays(1), none, none, none, listOf(rec)).band)
     }
+
+    @Test fun bandStagesGiveLatencyAndRatio() {
+        val start = LocalDateTime.of(2026, 12, 11, 23, 40)
+        val end = LocalDateTime.of(2026, 12, 12, 6, 50)
+        val p = byteArrayOf(0x1D, 0, 23, 40, 1, 23, 55, 2, 0, 30, 3, 2, 0, 1, 2, 40, 0, 6, 50)
+        val blocks = com.bandprobe.band.CrpProtocol.decodeSleepStages(p, start, end)!!
+        val band = com.bandprobe.band.CrpProtocol.BandSleep(start, end, 415, 97, blocks)
+        val e = SleepEstimator.estimate(night(180, 660).copy(band = band), after)!!
+        assertTrue(e.hasStages)
+        assertEquals(15, e.latencyMin)
+        assertEquals(415, e.asleepMin)
+        assertEquals(97, e.efficiency)
+        val m = e.stageMinutes()
+        assertEquals(15, m[com.bandprobe.band.SleepStage.AWAKE])
+        assertEquals(35 + 250, m[com.bandprobe.band.SleepStage.LIGHT])
+        assertEquals(90, m[com.bandprobe.band.SleepStage.DEEP])
+        assertEquals(40, m[com.bandprobe.band.SleepStage.REM])
+    }
 }
