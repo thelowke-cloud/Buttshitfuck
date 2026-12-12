@@ -105,11 +105,25 @@ data class SleepEstimate(
     val efficiency: Int get() = bandEfficiency ?: if (inBedMin == 0) 0 else asleepMin * 100 / inBedMin
     val hasStages: Boolean get() = blocks.isNotEmpty()
 
-    /** Minutes per stage, in the order Da Halo lists them. */
-    fun stageMinutes(): Map<SleepStage, Int> =
-        listOf(SleepStage.AWAKE, SleepStage.REM, SleepStage.LIGHT, SleepStage.DEEP).associateWith { st ->
-            blocks.filter { it.stage == st }.sumOf { it.duration.toMinutes().toInt() }
+    /**
+     * Minutes per stage, in the order Da Halo lists them, from falling asleep to the last sleep
+     * stage: like Da Halo, the awake time before falling asleep isn't counted as awake.
+     */
+    fun stageMinutes(): Map<SleepStage, Int> {
+        val inSleep = sleepPart(blocks)
+        return listOf(SleepStage.AWAKE, SleepStage.REM, SleepStage.LIGHT, SleepStage.DEEP).associateWith { st ->
+            inSleep.filter { it.stage == st }.sumOf { it.duration.toMinutes().toInt() }
         }
+    }
+
+    companion object {
+        /** The blocks from the first to the last non-awake one. */
+        fun sleepPart(blocks: List<SleepBlock>): List<SleepBlock> {
+            val first = blocks.indexOfFirst { it.stage != SleepStage.AWAKE }
+            val last = blocks.indexOfLast { it.stage != SleepStage.AWAKE }
+            return if (first < 0) emptyList() else blocks.subList(first, last + 1)
+        }
+    }
 }
 
 object SleepEstimator {
@@ -186,13 +200,16 @@ object SleepEstimator {
         val on = Duration.between(night.start, b.start).toMinutes().toInt().coerceIn(0, NIGHT_MINUTES)
         val off = Duration.between(night.start, b.end).toMinutes().toInt().coerceIn(on, NIGHT_MINUTES)
         if (b.blocks.isNotEmpty()) {
-            val awake = b.blocks.filter { it.stage == SleepStage.AWAKE }.sumOf { it.duration.toMinutes().toInt() }
+            // Awake = wake-ups after falling asleep (Da Halo shows none for a night that only
+            // has awake time before sleep). The time before falling asleep is the latency.
+            val awake = SleepEstimate.sleepPart(b.blocks).filter { it.stage == SleepStage.AWAKE }.sumOf { it.duration.toMinutes().toInt() }
             val firstSleep = b.blocks.firstOrNull { it.stage != SleepStage.AWAKE }?.start
             val hrIn = slotsIn(night.hr, on, off).filter { it > 0 }
             val hrvIn = slotsIn(night.hrv, on, off).filter { it > 0 }
             return SleepEstimate(
                 onset = on, wake = off,
-                asleepMin = b.asleepMin ?: ((off - on) - awake), awakeMin = awake,
+                asleepMin = b.asleepMin ?: SleepEstimate.sleepPart(b.blocks).filter { it.stage != SleepStage.AWAKE }.sumOf { it.duration.toMinutes().toInt() },
+                awakeMin = awake,
                 fromBand = true, ongoing = false,
                 lowestHr = hrIn.minOrNull(),
                 avgHr = hrIn.takeIf { it.isNotEmpty() }?.average()?.toInt(),

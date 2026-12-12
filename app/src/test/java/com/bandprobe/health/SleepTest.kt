@@ -159,9 +159,23 @@ class SleepTest {
         assertEquals(415, e.asleepMin)
         assertEquals(97, e.efficiency)
         val m = e.stageMinutes()
-        assertEquals(15, m[com.bandprobe.band.SleepStage.AWAKE])
+        assertEquals(0, m[com.bandprobe.band.SleepStage.AWAKE])   // before falling asleep = latency, not awake
+        assertEquals(0, e.awakeMin)
         assertEquals(35 + 250, m[com.bandprobe.band.SleepStage.LIGHT])
         assertEquals(90, m[com.bandprobe.band.SleepStage.DEEP])
         assertEquals(40, m[com.bandprobe.band.SleepStage.REM])
+    }
+
+    @Test fun wakeUpsInsideTheNightCountAsAwake() {
+        val start = LocalDateTime.of(2026, 12, 11, 23, 40)
+        val end = LocalDateTime.of(2026, 12, 12, 6, 50)
+        // asleep 23:55, awake 03:00–03:20, asleep again, up at 06:50
+        val p = byteArrayOf(0x1D, 0, 23, 40, 1, 23, 55, 0, 3, 0, 2, 3, 20, 0, 6, 50)
+        val blocks = com.bandprobe.band.CrpProtocol.decodeSleepStages(p, start, end)!!
+        val e = SleepEstimator.estimate(night(180, 660).copy(band = com.bandprobe.band.CrpProtocol.BandSleep(start, end, null, null, blocks)), after)!!
+        assertEquals(20, e.awakeMin)
+        assertEquals(15, e.latencyMin)
+        assertEquals(395, e.asleepMin)                               // 23:55–06:50 minus 20
+        assertEquals(20, e.stageMinutes()[com.bandprobe.band.SleepStage.AWAKE])
     }
 }

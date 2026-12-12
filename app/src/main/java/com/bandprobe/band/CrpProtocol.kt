@@ -365,7 +365,8 @@ object CrpProtocol {
         return SleepSummary(
             payload[0].toInt() and 0xFF, bandTime(start), bandTime(end),
             asleep.takeIf { it.isFinite() && it >= 0 }?.toInt() ?: 0,
-            (eff.takeIf { it.isFinite() } ?: 0f).times(100).let { kotlin.math.round(it).toInt() }.coerceIn(0, 100),
+            // Rounded down, as Da Halo shows it (0.9697 -> 96 %).
+            (eff.takeIf { it.isFinite() } ?: 0f).times(100).toInt().coerceIn(0, 100),
         )
     }
 

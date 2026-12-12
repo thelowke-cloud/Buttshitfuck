@@ -220,7 +220,7 @@ private fun SleepRatioCard(est: SleepEstimate) {
                     Box(Modifier.fillMaxWidth(m.toFloat() / total).height(10.dp).clip(RoundedCornerShape(5.dp)).background(stageColor(stage)))
                 }
                 Text(
-                    "  %d h %02d min · %d %%".format(m / 60, m % 60, m * 100 / total),
+                    "  %d h %02d min · %d %%".format(m / 60, m % 60, Math.round(m * 100f / total)),
                     style = MaterialTheme.typography.bodySmall,
                     modifier = Modifier.width(128.dp),
                     textAlign = androidx.compose.ui.text.style.TextAlign.End,
