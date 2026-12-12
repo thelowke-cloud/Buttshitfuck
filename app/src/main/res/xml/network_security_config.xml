@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Plain HTTP is allowed because the stream widget on the PC serves http:// on the home network.
+    The app itself only ever connects to a private address (StreamLinkProtocol.isPrivate).
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

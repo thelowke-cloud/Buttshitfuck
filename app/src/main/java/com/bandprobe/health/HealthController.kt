@@ -323,8 +323,41 @@ class HealthController(
 
     private fun startLive() {
         liveJob?.cancel()
-        if (!_settings.value.liveHr) return
+        if (!_settings.value.liveHr && !_matchLive.value) return
         liveJob = scope.launch { liveLoop() }
+    }
+
+    private val _matchLive = MutableStateFlow(false)
+    /** True between the stream widget's match start and end: live heart rate runs, night pause or not. */
+    val matchLive: StateFlow<Boolean> = _matchLive.asStateFlow()
+    private var matchGuard: Job? = null
+
+    /** A match started/ended on the PC. Switches itself off after 2 h if no end arrives. */
+    fun setMatchLive(on: Boolean) {
+        matchGuard?.cancel()
+        if (on == _matchLive.value) { if (on) armMatchGuard(); return }
+        _matchLive.value = on
+        log.info("stream link: match ${if (on) "started" else "ended"}")
+        if (on) { armMatchGuard(); if (liveJob?.isActive != true) startLive() }
+        else if (!_settings.value.liveHr) liveJob?.cancel()
+    }
+
+    private fun armMatchGuard() {
+        matchGuard = scope.launch { delay(2 * 3_600_000L); setMatchLive(false) }
+    }
+
+    private val _bpmSamples = kotlinx.coroutines.flow.MutableSharedFlow<Pair<Long, Int>>(extraBufferCapacity = 64)
+    /** Every live heart-rate value as (time, bpm), for the stream link. */
+    val bpmSamples: kotlinx.coroutines.flow.SharedFlow<Pair<Long, Int>> = _bpmSamples
+
+    /** A buzz asked for by the stream widget. False if the band can't buzz now. */
+    fun remoteBuzz(count: Int, long: Boolean): Boolean {
+        if (!client.isReady || !isCrp || buzzJob?.isActive == true || wakeJob?.isActive == true || ringJob?.isActive == true) return false
+        buzzOnce {
+            pattern(count.coerceIn(1, 3))
+            if (long) { delay(500); buzz(2_000) }
+        }
+        return true
     }
 
     /**
@@ -342,7 +375,7 @@ class HealthController(
                 val t = _today.value
                 val pause = when {
                     !client.isReady || !isCrp -> "not connected"
-                    HealthSettings.livePaused(LocalTime.now(zone).hour) -> "paused at night (%02d:00–%02d:00) so the band can track sleep".format(HealthSettings.LIVE_PAUSE_FROM, HealthSettings.LIVE_PAUSE_UNTIL)
+                    !_matchLive.value && HealthSettings.livePaused(LocalTime.now(zone).hour) -> "paused at night (%02d:00–%02d:00) so the band can track sleep".format(HealthSettings.LIVE_PAUSE_FROM, HealthSettings.LIVE_PAUSE_UNTIL)
                     t.worn == false -> "paused: band is off your wrist"
                     (t.battery ?: 100) <= HealthSettings.LIVE_MIN_BATTERY && !t.charging -> "paused: band battery ${t.battery} %"
                     t.charging -> "paused: band is charging"
@@ -594,6 +627,7 @@ class HealthController(
     private fun onLiveBpm(bpm: Int) {
         _today.update { it.copy(liveBpm = bpm, liveAt = System.currentTimeMillis()) }
         _liveSeries.update { (it + bpm).takeLast(300) }
+        _bpmSamples.tryEmit(System.currentTimeMillis() to bpm)
         _measuring.update { m -> if (m?.metric == Metric.HR) m.copy(live = bpm) else m }
         val high = _settings.value.hrHigh
         val now = System.currentTimeMillis()
@@ -1220,7 +1254,7 @@ class HealthController(
         val s = f(old)
         _settings.value = s
         if (s.syncMinutes != old.syncMinutes && periodicJob?.isActive == true) startPeriodic()
-        if (s.liveHr != old.liveHr) { if (s.liveHr) startLive() else liveJob?.cancel() }
+        if (s.liveHr != old.liveHr) { if (s.liveHr) startLive() else if (!_matchLive.value) liveJob?.cancel() }
         prefs.edit()
             .putInt("h_step_goal", s.stepGoal)
             .putBoolean("h_notify_goal", s.notifyGoal)
@@ -1269,6 +1303,22 @@ class HealthController(
         buzzMessagesOnly = prefs.getBoolean("h_buzz_msg_only", true),
         buzzQuietNight = prefs.getBoolean("h_buzz_quiet", true),
     )
+
+    /**
+     * The latest night that is over: before 20:00 the one that ended this morning, later still
+     * that one until tonight's sleep has started; the night before if you're still asleep.
+     */
+    fun finishedNight(now: LocalDateTime = LocalDateTime.now(zone)): Pair<Night, SleepEstimate>? {
+        var date = latestNightDate(now)
+        var n = night(date)
+        var e = SleepEstimator.estimate(n, now)
+        if (e == null || e.ongoing) {
+            date = date.minusDays(1)
+            n = night(date)
+            e = SleepEstimator.estimate(n, now)?.takeIf { !it.ongoing }
+        }
+        return e?.let { n to it }
+    }
 
     fun hrDay(date: LocalDate): IntArray? = store.hrDay(date)
 

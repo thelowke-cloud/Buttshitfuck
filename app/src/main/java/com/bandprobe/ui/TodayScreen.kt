@@ -81,6 +81,7 @@ fun TodayScreen(
         item { RawLogsCard(vm) }
         item { BuzzCard(vm) }
         item { ScreenTimeCard(vm) }
+        item { StreamLinkCard(vm) }
         item { SettingsCard(vm, notificationsOk, requestNotifications) }
         item {
             Text(

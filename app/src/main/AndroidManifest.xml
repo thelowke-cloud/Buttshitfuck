@@ -44,11 +44,17 @@
 
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
 
-    <!-- Deliberately no INTERNET permission. -->
+    <!--
+        INTERNET only for the stream link to the PC on the home network: the app refuses any
+        address that isn't private (10.x, 172.16-31.x, 192.168.x, fc00::/7, fe80::/10), never
+        follows redirects and sends no analytics. See docs/stream-link.md.
+    -->
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <application
         android:name=".app.BandProbeApp"
         android:allowBackup="false"
+        android:networkSecurityConfig="@xml/network_security_config"
         android:icon="@drawable/ic_launcher"
         android:label="@string/app_name"
         android:supportsRtl="true"

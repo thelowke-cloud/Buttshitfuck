@@ -46,6 +46,9 @@ class BandHub(private val app: Application) {
     val client = MoyoungClient(app, log, scope)
     val health = HealthController(app, client, log, scope)
 
+    /** The link to the stream widget on the PC (home network only); created after [health]. */
+    val link: StreamLink by lazy { StreamLink(this, app) }
+
     private val prefs = app.getSharedPreferences("bandprobe", Context.MODE_PRIVATE)
 
     private val _bindKey = MutableStateFlow(prefs.getString(PREF_BIND_KEY, "") ?: "")
@@ -96,6 +99,8 @@ class BandHub(private val app: Application) {
         scope.launch {
             health.today.map { it.lastSync }.distinctUntilChanged().collect { runCatching { Widgets.updateSleep(app, this@BandHub) } }
         }
+        // The stream link starts itself if it was on.
+        scope.launch { link }
         // Background setting switched: start or stop the service right away.
         scope.launch {
             health.settings.map { it.background }.distinctUntilChanged().collect { on ->

@@ -9,7 +9,6 @@ import android.content.Intent
 import android.widget.RemoteViews
 import com.bandprobe.R
 import com.bandprobe.band.MoyoungClient.ConnState
-import com.bandprobe.health.SleepEstimator
 import com.bandprobe.health.SleepScorer
 import com.bandprobe.band.SleepStage
 import com.bandprobe.health.latestNightDate
@@ -71,17 +70,10 @@ object Widgets {
         val ids = ids(ctx, SleepWidget::class.java)
         if (ids.isEmpty()) return
         val health = hub.health
-        val now = LocalDateTime.now()
-        // Before 20:00 the latest night is the one that ended this morning; later on, keep
-        // showing it until tonight's sleep has started.
-        var date = latestNightDate(now)
-        var night = health.night(date)
-        var est = SleepEstimator.estimate(night, now)
-        if (est == null || est.ongoing) {
-            date = date.minusDays(1)
-            night = health.night(date)
-            est = SleepEstimator.estimate(night, now)?.takeIf { !it.ongoing }
-        }
+        val found = health.finishedNight()
+        val night = found?.first
+        val est = found?.second
+        val date = night?.date ?: latestNightDate(LocalDateTime.now())
         val v = RemoteViews(ctx.packageName, R.layout.widget_sleep)
         v.setTextViewText(R.id.w_night, date.format(java.time.format.DateTimeFormatter.ofPattern("EEE d")))
         if (est == null) {
@@ -91,9 +83,9 @@ object Widgets {
             v.setTextViewText(R.id.w_stages, "")
         } else {
             v.setTextViewText(R.id.w_asleep, "%d h %02d".format(est.asleepMin / 60, est.asleepMin % 60))
-            v.setTextViewText(R.id.w_score, SleepScorer.score(night, est)?.let { "${it.score} ${it.label}" } ?: "")
+            v.setTextViewText(R.id.w_score, SleepScorer.score(night!!, est)?.let { "${it.score} ${it.label}" } ?: "")
             val hm = java.time.format.DateTimeFormatter.ofPattern("HH:mm")
-            val fell = night.timeAt(est.onset + (est.latencyMin ?: 0)).format(hm)
+            val fell = night!!.timeAt(est.onset + (est.latencyMin ?: 0)).format(hm)
             v.setTextViewText(R.id.w_times, "$fell → ${night.timeAt(est.wake).format(hm)} · ${est.efficiency} % efficient")
             v.setTextViewText(R.id.w_stages, if (est.hasStages) {
                 val m = est.stageMinutes()
