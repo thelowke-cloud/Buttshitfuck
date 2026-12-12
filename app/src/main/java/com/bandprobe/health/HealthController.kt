@@ -106,6 +106,12 @@ data class HealthSettings(
     val buzzQuietNight: Boolean = true,
     /** Not when the phone's Do Not Disturb would hide the notification. */
     val buzzFollowDnd: Boolean = true,
+    /** Apps that count as scrolling/gaming for the screen-time nudge (needs Usage access). */
+    val scrollApps: Set<String> = emptySet(),
+    /** Minutes in those apps in one go before the band nudges. */
+    val scrollLimit: Int = 20,
+    /** Minute of day from which phone use (screen on 5+ min) gets nudged until 05:00; -1 = off. */
+    val curfew: Int = -1,
 ) {
     companion object {
         const val MOVE_MIN_STEPS = 50
@@ -289,6 +295,7 @@ class HealthController(
             }
         }
         scope.launch { moveReminderLoop() }
+        scope.launch { screenTimeLoop() }
     }
 
     // ------------------------------------------------------------------ connection hooks
@@ -987,17 +994,179 @@ class HealthController(
     /** Reads the page of today's minute log holding [now] (and the one before at a page start). */
     private suspend fun minuteMoving(now: LocalTime): Boolean {
         val minute = now.hour * 60 + now.minute
+        return SmartAlarm.moving(readMinutes(minute - SmartAlarm.LOOK, minute), minute)
+    }
+
+    /** Today's raw minute log (2/19), only the pages covering minutes [from]..[to] read from the band. */
+    private suspend fun readMinutes(from: Int, to: Int): IntArray {
         val values = IntArray(1440)
         val per = DayLog.MINUTES.slots / DayLog.MINUTES.pages
-        val pages = ((minute - SmartAlarm.LOOK).coerceAtLeast(0) / per)..(minute / per).coerceAtMost(DayLog.MINUTES.pages - 1)
+        val pages = (from.coerceAtLeast(0) / per)..(to / per).coerceAtMost(DayLog.MINUTES.pages - 1)
         for (page in pages) {
             val q = CrpProtocol.queryMinuteLog(0, page)
             val f = client.send(q, ResponseSpec.crp(q, 6_000)) ?: throw BandException("no reply")
             val body = CrpProtocol.decodeLogPage(f, CrpCmd.QUERY_MINUTES, 2, per).body ?: continue
             for (i in body.indices) values[page * per + i] = body[i].toInt() and 0xFF
         }
-        return SmartAlarm.moving(values, minute)
+        return values
     }
+
+    // ------------------------------------------------------------------ power nap
+
+    data class NapStatus(val text: String, val running: Boolean)
+    private val _nap = MutableStateFlow<NapStatus?>(null)
+    val nap: StateFlow<NapStatus?> = _nap.asStateFlow()
+    private var napJob: Job? = null
+
+    /** Wakes you [length] minutes after the band's minute log shows you've fallen asleep. */
+    fun startNap(length: Int) {
+        if (napJob?.isActive == true || wakeJob?.isActive == true) return
+        if (!client.isReady || !isCrp) { _nap.value = NapStatus("Connect the band first", false); return }
+        val pm = appContext.getSystemService(android.os.PowerManager::class.java)
+        val wl = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "BandProbe:nap")
+            .apply { acquire((length + PowerNap.FALL_ASLEEP_MAX + 15) * 60_000L) }
+        napJob = scope.launch {
+            val t0 = LocalTime.now(zone)
+            val start = t0.hour * 60 + t0.minute
+            var onset: Int? = null
+            var done = "Stopped"
+            try {
+                log.info("power nap: $length min")
+                while (true) {
+                    val nowT = LocalTime.now(zone)
+                    var now = nowT.hour * 60 + nowT.minute
+                    if (now < start) now += 1440 // past midnight: only the timer counts
+                    if (onset == null && now < 1440 && client.isReady) {
+                        onset = runCatching { PowerNap.onset(readMinutes(start, now), start, now) }
+                            .getOrElse { log.warn("nap check: ${it.message}"); null }
+                        if (onset != null) log.info("power nap: asleep from ${hm(onset)}")
+                    }
+                    val wakeAt = PowerNap.wakeAt(start, onset, length)
+                    if (now >= wakeAt) break
+                    _nap.value = NapStatus(
+                        if (onset == null) "Waiting for you to fall asleep (5 still minutes). Started ${hm(start)}; ends by ${hm(wakeAt)} at the latest."
+                        else "Asleep since ${hm(onset)} · waking you at ${hm(wakeAt)}",
+                        true,
+                    )
+                    delay(PowerNap.CHECK_MS)
+                }
+                done = if (onset != null) "Slept from ${hm(onset)}" else "Didn't see you fall asleep"
+                wakeUp("Nap over · $done")
+                wakeJob?.join()
+            } finally {
+                if (wl.isHeld) wl.release()
+                _nap.value = NapStatus("Last nap: $done", false)
+            }
+        }
+    }
+
+    fun stopNap() { napJob?.cancel(); wakeJob?.cancel() }
+
+    private fun hm(minuteOfDay: Int) = "%02d:%02d".format((minuteOfDay / 60) % 24, minuteOfDay % 60)
+
+    // ------------------------------------------------------------------ screen time
+
+    private val _screenTime = MutableStateFlow<String?>(null)
+    /** "Instagram + TikTok for 23 min, nudged twice" while a session runs. */
+    val screenTime: StateFlow<String?> = _screenTime.asStateFlow()
+
+    private suspend fun screenTimeLoop() {
+        var sessionKey: Long? = null
+        var sent = 0
+        var screenOnSince: Long? = null
+        var curfewSent = 0
+        val pm = appContext.getSystemService(android.os.PowerManager::class.java)
+        while (true) {
+            delay(30_000)
+            val s = _settings.value
+            val now = System.currentTimeMillis()
+            // Watched apps in one go.
+            val start = if (s.scrollApps.isEmpty()) null else runCatching { ScreenTime.sessionStart(usageEvents(now), s.scrollApps) }.getOrNull()
+            if (start != sessionKey) { sessionKey = start; sent = 0 }
+            if (start != null) {
+                val mins = (now - start) / 60_000
+                val due = ScreenTime.nudgesDue(mins, s.scrollLimit)
+                _screenTime.value = "In ${s.scrollApps.joinToString(" / ") { appName(it) }} for $mins min" + if (sent > 0) " · nudged $sent×" else ""
+                if (due > sent && nudge(due, "$mins min of scrolling")) sent = due
+            } else {
+                _screenTime.value = null
+            }
+            // Phone in bed.
+            val on = pm?.isInteractive == true
+            if (!on) { screenOnSince = null; curfewSent = 0; continue }
+            if (screenOnSince == null) screenOnSince = now
+            val t = LocalTime.now(zone)
+            if (ScreenTime.inCurfew(t.hour * 60 + t.minute, s.curfew)) {
+                val mins = (now - screenOnSince!!) / 60_000
+                if (mins >= ScreenTime.CURFEW_GRACE_MIN) {
+                    val due = 1 + ((mins - ScreenTime.CURFEW_GRACE_MIN) / ScreenTime.CURFEW_REPEAT_MIN).toInt()
+                    if (due > curfewSent && nudge(due, "phone after bedtime")) curfewSent = due
+                }
+            }
+        }
+    }
+
+    /** Nudge [n] (stronger each time). False if the band couldn't buzz, so it's tried again. */
+    private fun nudge(n: Int, why: String): Boolean {
+        if (!client.isReady || !isCrp || buzzJob?.isActive == true || wakeJob?.isActive == true || ringJob?.isActive == true) return false
+        log.info("nudge $n: $why")
+        buzzOnce {
+            pattern(ScreenTime.buzzesFor(n))
+            if (ScreenTime.longBuzzFor(n)) { delay(500); buzz(2_000) }
+        }
+        return true
+    }
+
+    /** Foreground changes of the last 4 hours from Android (needs Usage access). */
+    private fun usageEvents(now: Long): List<ScreenTime.Event> {
+        val usm = appContext.getSystemService(android.app.usage.UsageStatsManager::class.java) ?: return emptyList()
+        val evs = usm.queryEvents(now - 4 * 3_600_000L, now)
+        val out = ArrayList<ScreenTime.Event>()
+        val e = android.app.usage.UsageEvents.Event()
+        while (evs.hasNextEvent()) {
+            evs.getNextEvent(e)
+            when (e.eventType) {
+                android.app.usage.UsageEvents.Event.ACTIVITY_RESUMED -> out += ScreenTime.Event(e.timeStamp, e.packageName, true)
+                android.app.usage.UsageEvents.Event.ACTIVITY_PAUSED -> out += ScreenTime.Event(e.timeStamp, e.packageName, false)
+                android.app.usage.UsageEvents.Event.SCREEN_NON_INTERACTIVE,
+                android.app.usage.UsageEvents.Event.KEYGUARD_SHOWN -> out += ScreenTime.Event(e.timeStamp, null, false)
+            }
+        }
+        return out
+    }
+
+    // ------------------------------------------------------------------ session timer
+
+    private val _timer = MutableStateFlow<String?>(null)
+    /** For things the phone can't see (a game on the PC): "Ends 21:40". */
+    val timer: StateFlow<String?> = _timer.asStateFlow()
+    private var timerJob: Job? = null
+
+    fun startTimer(minutes: Int) {
+        timerJob?.cancel()
+        val pm = appContext.getSystemService(android.os.PowerManager::class.java)
+        val wl = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "BandProbe:timer").apply { acquire((minutes + 35) * 60_000L) }
+        timerJob = scope.launch {
+            val end = LocalTime.now(zone).plusMinutes(minutes.toLong())
+            try {
+                _timer.value = "$minutes min · ends ${end.format(HM)}"
+                delay(minutes * 60_000L)
+                // Time's up, then a stronger reminder every 10 min (three at most).
+                for (n in 1..4) {
+                    _timer.value = if (n == 1) "Time's up (${end.format(HM)})" else "Time's up ${(n - 1) * 10} min ago"
+                    var tries = 0
+                    // 3 buzzes, then 3 buzzes and a long one.
+                    while (!nudge(if (n == 1) 3 else 4, "timer") && tries++ < 20) delay(3_000)
+                    if (n < 4) delay(10 * 60_000L)
+                }
+            } finally {
+                if (wl.isHeld) wl.release()
+                _timer.value = null
+            }
+        }
+    }
+
+    fun stopTimer() { timerJob?.cancel() }
 
     // ------------------------------------------------------------------ move reminder
 
@@ -1055,6 +1224,9 @@ class HealthController(
             .putString("h_app_buzz", AppAlerts.encode(s.appBuzz))
             .putBoolean("h_buzz_calls", s.buzzCalls)
             .putBoolean("h_buzz_dnd", s.buzzFollowDnd)
+            .putString("h_scroll_apps", ScreenTime.encode(s.scrollApps))
+            .putInt("h_scroll_limit", s.scrollLimit)
+            .putInt("h_curfew", s.curfew)
             .putBoolean("h_buzz_msg_only", s.buzzMessagesOnly)
             .putBoolean("h_buzz_quiet", s.buzzQuietNight)
             .putBoolean("h_auto_reconnect", s.autoReconnect)
@@ -1081,6 +1253,9 @@ class HealthController(
             ?: if (prefs.getBoolean("h_buzz_ig", false)) mapOf(AppAlerts.INSTAGRAM to 2) else emptyMap(),
         buzzCalls = prefs.getBoolean("h_buzz_calls", false),
         buzzFollowDnd = prefs.getBoolean("h_buzz_dnd", true),
+        scrollApps = ScreenTime.decode(prefs.getString("h_scroll_apps", null)),
+        scrollLimit = prefs.getInt("h_scroll_limit", 20).takeIf { it in ScreenTime.LIMITS } ?: 20,
+        curfew = prefs.getInt("h_curfew", -1).takeIf { it in ScreenTime.CURFEWS } ?: -1,
         buzzMessagesOnly = prefs.getBoolean("h_buzz_msg_only", true),
         buzzQuietNight = prefs.getBoolean("h_buzz_quiet", true),
     )

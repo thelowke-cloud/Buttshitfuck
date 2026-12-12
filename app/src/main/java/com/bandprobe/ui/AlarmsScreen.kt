@@ -56,6 +56,7 @@ fun AlarmsScreen(vm: ProbeViewModel, goTo: (Tab) -> Unit) {
         item { Text("Alarms", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold) }
         item { ConnectionBar(vm, goTo) }
         item { SmartAlarmCard(vm, ready) }
+        item { NapCard(vm, ready) }
         item {
             HealthCard("On the band", trailing = { TextButton(onClick = vm.health::refreshAlarms, enabled = ready) { Text("Refresh") } }) {
                 nextAlarmText(today.alarms)?.let { Text("Next: $it", style = MaterialTheme.typography.titleMedium) }
@@ -248,4 +249,32 @@ private fun TimeDialog(hour: Int, minute: Int, onDismiss: () -> Unit, onSave: (I
         confirmButton = { TextButton(onClick = { onSave(tp.hour, tp.minute) }) { Text("Save") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
+}
+
+/** Power nap: wake [length] minutes after the band sees you fall asleep. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun NapCard(vm: ProbeViewModel, ready: Boolean) {
+    val nap by vm.health.nap.collectAsState()
+    var length by remember { mutableStateOf(20) }
+    val running = nap?.running == true
+    HealthCard("Power nap") {
+        if (!running) {
+            Text("Sleep for", style = MaterialTheme.typography.labelLarge)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                com.bandprobe.health.PowerNap.LENGTHS.forEach { m -> FilterChip(selected = length == m, onClick = { length = m }, label = { Text("$m min") }) }
+            }
+            Button(onClick = { vm.health.startNap(length) }, enabled = ready) { Text("Start $length-min nap") }
+        } else {
+            OutlinedButton(onClick = vm.health::stopNap) { Text("Stop") }
+        }
+        nap?.let { Text(it.text, style = MaterialTheme.typography.bodySmall) }
+        Text(
+            "The timer starts when you fall asleep: the phone reads the band's minute-by-minute movement every minute, and " +
+                "${com.bandprobe.health.PowerNap.ONSET_STILL} minutes lying still in a row count as asleep. If that doesn't happen, the nap " +
+                "ends ${com.bandprobe.health.PowerNap.FALL_ASLEEP_MAX} min after the planned time. 10–25 min wakes you before deep sleep; 90 min is a full sleep cycle.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
 }

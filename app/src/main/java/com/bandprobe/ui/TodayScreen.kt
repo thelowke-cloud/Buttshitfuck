@@ -80,6 +80,7 @@ fun TodayScreen(
         item { BandSettingsCard(vm) }
         item { RawLogsCard(vm) }
         item { BuzzCard(vm) }
+        item { ScreenTimeCard(vm) }
         item { SettingsCard(vm, notificationsOk, requestNotifications) }
         item {
             Text(
