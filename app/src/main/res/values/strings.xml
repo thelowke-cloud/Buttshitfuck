@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">Band Probe</string>
+    <string name="widget_today_desc">Steps, heart rate and band battery</string>
+    <string name="widget_sleep_desc">Last night\'s sleep and score</string>
 </resources>

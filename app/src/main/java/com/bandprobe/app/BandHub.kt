@@ -26,6 +26,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -85,6 +86,15 @@ class BandHub(private val app: Application) {
                     if (!user) scheduleReconnect()
                 }
             }
+        }
+        // Home-screen widgets: today's numbers at most every 30 s, last night after each sync.
+        scope.launch {
+            kotlinx.coroutines.flow.combine(client.state, health.today, health.settings) { _, _, _ -> }
+                .conflate()
+                .collect { runCatching { Widgets.updateToday(app, this@BandHub) }; delay(30_000) }
+        }
+        scope.launch {
+            health.today.map { it.lastSync }.distinctUntilChanged().collect { runCatching { Widgets.updateSleep(app, this@BandHub) } }
         }
         // Background setting switched: start or stop the service right away.
         scope.launch {

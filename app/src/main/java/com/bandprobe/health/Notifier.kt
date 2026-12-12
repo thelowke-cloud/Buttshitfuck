@@ -26,12 +26,25 @@ class Notifier(context: Context) {
         BAND("band", "Band status", NotificationManager.IMPORTANCE_DEFAULT),
         MEASURE("measure", "Measurements", NotificationManager.IMPORTANCE_LOW),
         SERVICE("service", "Band connection (always on)", NotificationManager.IMPORTANCE_LOW),
+        WAKE("wake", "Wake-up running", NotificationManager.IMPORTANCE_LOW),
+        /** Rings on the phone when the band isn't connected at alarm time. */
+        ALARM("alarm", "Smart alarm (phone fallback)", NotificationManager.IMPORTANCE_HIGH),
     }
 
     init {
         if (Build.VERSION.SDK_INT >= 26) {
             val nm = ctx.getSystemService(NotificationManager::class.java)
-            Channel.entries.forEach { nm.createNotificationChannel(NotificationChannel(it.id, it.title, it.importance)) }
+            Channel.entries.forEach { c ->
+                val ch = NotificationChannel(c.id, c.title, c.importance)
+                if (c == Channel.ALARM) {
+                    ch.setSound(
+                        android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_ALARM),
+                        android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_ALARM).build(),
+                    )
+                    ch.enableVibration(true)
+                }
+                nm.createNotificationChannel(ch)
+            }
         }
     }
 
@@ -60,6 +73,57 @@ class Notifier(context: Context) {
         }
     }
 
+    private fun openApp(): PendingIntent = PendingIntent.getActivity(
+        ctx, 0,
+        Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+    )
+
+    private fun stopWake(): PendingIntent = PendingIntent.getBroadcast(
+        ctx, 3,
+        Intent(ctx, com.bandprobe.app.SmartAlarmReceiver::class.java).setAction(com.bandprobe.app.SmartAlarmScheduler.ACTION_STOP),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+    )
+
+    private fun notify(id: Int, n: android.app.Notification) {
+        if (!allowed()) return
+        try {
+            NotificationManagerCompat.from(ctx).notify(id, n)
+        } catch (_: SecurityException) {
+        }
+    }
+
+    /** Silent, while the band buzzes: has a Stop button. */
+    fun postWake(reason: String) = notify(
+        ID_WAKE,
+        NotificationCompat.Builder(ctx, Channel.WAKE.id)
+            .setSmallIcon(R.drawable.ic_stat_band)
+            .setContentTitle("Good morning ☀️")
+            .setContentText("$reason. Walk 20 steps or tap Stop.")
+            .setContentIntent(openApp())
+            .setOngoing(true)
+            .setSilent(true)
+            .addAction(0, "Stop", stopWake())
+            .build(),
+    )
+
+    /** The band isn't connected at alarm time: ring on the phone instead. */
+    fun postAlarmFallback(time: String) = notify(
+        ID_ALARM,
+        NotificationCompat.Builder(ctx, Channel.ALARM.id)
+            .setSmallIcon(R.drawable.ic_stat_band)
+            .setContentTitle("Alarm $time")
+            .setContentText("The band wasn't connected, so the phone is ringing instead.")
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setContentIntent(openApp())
+            .setAutoCancel(true)
+            .build()
+            .also { it.flags = it.flags or android.app.Notification.FLAG_INSISTENT },
+    )
+
+    fun cancel(id: Int) = NotificationManagerCompat.from(ctx).cancel(id)
+
     companion object {
         const val ID_GOAL = 1
         const val ID_BATTERY = 2
@@ -68,5 +132,7 @@ class Notifier(context: Context) {
         const val ID_MEASURE = 5
         const val ID_HR_HIGH = 6
         const val ID_MOVE = 7
+        const val ID_WAKE = 8
+        const val ID_ALARM = 9
     }
 }

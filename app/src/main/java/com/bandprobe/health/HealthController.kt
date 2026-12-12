@@ -29,6 +29,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.time.Instant
 import java.time.LocalDate
@@ -95,12 +96,16 @@ data class HealthSettings(
     val syncMinutes: Int = 5,
     /** Keep the band measuring heart rate all the time (restarting 1/9 01), except at night. */
     val liveHr: Boolean = false,
-    /** Buzz the band for Instagram notifications (needs Notification access). */
-    val buzzInstagram: Boolean = false,
-    /** Only for direct messages, not likes, comments or follows. */
+    /** Apps whose notifications buzz the band: package -> number of short buzzes (needs Notification access). */
+    val appBuzz: Map<String, Int> = emptyMap(),
+    /** Buzz while the phone rings. */
+    val buzzCalls: Boolean = false,
+    /** Only for messages, not likes, comments or follows. */
     val buzzMessagesOnly: Boolean = true,
     /** Not from 22:00 to 08:00. */
     val buzzQuietNight: Boolean = true,
+    /** Not when the phone's Do Not Disturb would hide the notification. */
+    val buzzFollowDnd: Boolean = true,
 ) {
     companion object {
         const val MOVE_MIN_STEPS = 50
@@ -126,6 +131,7 @@ class HealthController(
     private val log: BleLog,
     private val scope: CoroutineScope,
 ) {
+    private val appContext: Context = app
     val store = HealthStore(File(app.filesDir, "health"))
     val notifier = Notifier(app)
     private val prefs = app.getSharedPreferences("bandprobe", Context.MODE_PRIVATE)
@@ -715,7 +721,7 @@ class HealthController(
 
     /** One buzz job at a time: 19:45 log showed 12 taps in 2 s each starting their own 9/2 on/off pair. */
     private fun buzzOnce(block: suspend () -> Unit) {
-        if (!client.isReady || !isCrp || buzzJob?.isActive == true) return
+        if (!client.isReady || !isCrp || buzzJob?.isActive == true || wakeJob?.isActive == true || ringJob?.isActive == true) return
         buzzJob = scope.launch {
             _buzzing.value = true
             try {
@@ -751,29 +757,247 @@ class HealthController(
 
     // ------------------------------------------------------------------ app notifications
 
-    private var lastAppBuzzMs = 0L
-    private val _lastAppAlert = MutableStateFlow<String?>(null)
-    /** "15:52 Instagram message → buzzed", for the settings card. */
-    val lastAppAlert: StateFlow<String?> = _lastAppAlert.asStateFlow()
+    private val lastAppBuzz = HashMap<String, Long>()
+    private var ringJob: Job? = null
+    private var ringKey: String? = null
+    private val _appAlerts = MutableStateFlow<List<String>>(emptyList())
+    /** The last few notifications looked at, newest first: "15:52 Instagram message → buzz ×2". */
+    val appAlerts: StateFlow<List<String>> = _appAlerts.asStateFlow()
 
     /** Called by [com.bandprobe.app.AlertListener] on the main thread. */
-    fun onAppNotification(p: AppAlerts.Posted) {
+    fun onAppNotification(key: String, p: AppAlerts.Posted) {
+        val s = _settings.value
+        val call = AppAlerts.isIncomingCall(p)
+        // A call notification changing from ringing to answered ends the ringing.
+        if (!call && key == ringKey) ringJob?.cancel()
+        if (!call && p.pkg !in s.appBuzz) return
+        if (call && !s.buzzCalls) return
         val now = System.currentTimeMillis()
-        var d = AppAlerts.decide(p, _settings.value, LocalTime.now(zone).hour, now, lastAppBuzzMs)
-        if (d == AppAlerts.Decision.Buzz && (!client.isReady || !isCrp)) d = AppAlerts.Decision.Skip("band not connected")
-        if (d == AppAlerts.Decision.Buzz && buzzJob?.isActive == true) d = AppAlerts.Decision.Skip("band already buzzing")
-        val what = if (AppAlerts.isMessage(p)) "message" else "notification"
-        if (_settings.value.buzzInstagram) {
-            log.info("Instagram $what (channel ${p.channelId}, category ${p.category}) -> ${d.text}")
-            _lastAppAlert.value = "${LocalTime.now(zone).format(HM)} Instagram $what → " + if (d == AppAlerts.Decision.Buzz) "buzzed" else d.text
+        var d = AppAlerts.decide(p, s, LocalTime.now(zone).hour, now, lastAppBuzz[p.pkg] ?: 0L)
+        if (d !is AppAlerts.Decision.Skip && (!client.isReady || !isCrp)) d = AppAlerts.Decision.Skip("band not connected")
+        if (d is AppAlerts.Decision.Buzz && (buzzJob?.isActive == true || wakeJob?.isActive == true)) d = AppAlerts.Decision.Skip("band already buzzing")
+        if (call && key == ringKey && ringJob?.isActive == true) return // same call updated
+        val what = when {
+            call -> "call"
+            AppAlerts.isMessage(p) -> "message"
+            else -> "notification"
         }
-        if (d != AppAlerts.Decision.Buzz) return
-        lastAppBuzzMs = now
-        buzzOnce { buzz(700); delay(350); buzz(700) }
+        log.info("${appName(p.pkg)} $what (channel ${p.channelId}, category ${p.category}) -> ${d.text}")
+        _appAlerts.update { (listOf("${LocalTime.now(zone).format(HM)} ${appName(p.pkg)} $what → ${d.text}") + it).take(5) }
+        when (d) {
+            is AppAlerts.Decision.Buzz -> { lastAppBuzz[p.pkg] = now; buzzOnce { pattern(d.count) } }
+            AppAlerts.Decision.Ring -> ring(key)
+            is AppAlerts.Decision.Skip -> Unit
+        }
     }
 
-    /** Two short buzzes from the settings card, to feel what a message will be like. */
-    fun testAppBuzz() = buzzOnce { buzz(700); delay(350); buzz(700) }
+    fun onAppNotificationRemoved(key: String) {
+        if (key == ringKey) ringJob?.cancel()
+    }
+
+    /** Long buzzes until the call notification goes away (answered, declined, missed) or [AppAlerts.CALL_MAX_MS]. */
+    private fun ring(key: String) {
+        if (wakeJob?.isActive == true) return
+        buzzJob?.cancel()
+        ringJob?.cancel()
+        ringKey = key
+        ringJob = scope.launch {
+            try {
+                withTimeoutOrNull(AppAlerts.CALL_MAX_MS) {
+                    while (true) { buzz(AppAlerts.CALL_ON_MS); delay(AppAlerts.CALL_OFF_MS) }
+                }
+            } finally {
+                ringKey = null
+            }
+        }
+    }
+
+    private suspend fun pattern(count: Int) {
+        repeat(count) { i ->
+            if (i > 0) delay(AppAlerts.GAP_MS)
+            buzz(AppAlerts.BUZZ_MS)
+        }
+    }
+
+    /** Feel a pattern from the settings card. */
+    fun testAppBuzz(count: Int) = buzzOnce { pattern(count) }
+
+    private val appNames = HashMap<String, String>()
+    fun appName(pkg: String): String = appNames.getOrPut(pkg) {
+        AppAlerts.KNOWN.firstOrNull { it.first == pkg }?.second
+            ?: runCatching { appContext.packageManager.let { pm -> pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString() } }.getOrDefault(pkg)
+    }
+
+    // ------------------------------------------------------------------ wake-up + smart alarm
+
+    /** One step of an escalating wake-up: vibration level, buzz, pause, and how many buzzes. */
+    private class WakeStage(val level: Int, val onMs: Long, val offMs: Long, val buzzes: Int)
+
+    /** Gentle -> hard over about 2 minutes, then level 3 with long buzzes until dismissed. */
+    private val escalation = listOf(
+        WakeStage(1, 2_000, 10_000, 3),
+        WakeStage(2, 3_000, 6_000, 4),
+        WakeStage(3, 5_000, 2_000, Int.MAX_VALUE),
+    )
+
+    data class WakeStatus(val text: String, val running: Boolean)
+
+    private val _wake = MutableStateFlow<WakeStatus?>(null)
+    /** The running or last wake-up, for the Alarms screen. */
+    val wake: StateFlow<WakeStatus?> = _wake.asStateFlow()
+    private var wakeJob: Job? = null
+
+    /**
+     * Escalating wake-up: the phone buzzes the band until the step counter has gone up by
+     * [stepGoal], the band reports it was taken off (3/7 00), [stopWake] is called, or
+     * [SmartAlarm.MAX_WAKE_MS] passes. Shaking the wrist also counts steps.
+     */
+    fun wakeUp(reason: String, stepGoal: Int = 20) {
+        if (wakeJob?.isActive == true) return
+        if (!client.isReady || !isCrp) { _wake.value = WakeStatus("Band not connected: can't buzz", false); return }
+        ringJob?.cancel()
+        buzzJob?.cancel()
+        wakeJob = scope.launch {
+            val t0 = System.currentTimeMillis()
+            var baseline: Int? = _today.value.steps?.steps
+            var latest = baseline
+            var removed = false
+            var buzzes = 0
+            fun walked() = if (baseline == null || latest == null) 0 else latest!! - baseline!!
+            fun done() = walked() >= stepGoal || removed
+            notifier.postWake(reason)
+            val watchers = listOf(
+                launch(start = CoroutineStart.UNDISPATCHED) {
+                    client.stepsNotifications.collect { if (baseline == null) baseline = it.steps; latest = it.steps }
+                },
+                launch(start = CoroutineStart.UNDISPATCHED) {
+                    client.incoming.collect { inc -> if (CrpProtocol.decodeWearState(inc.frame) == false) removed = true }
+                },
+                // The band doesn't always push steps while buzzing: read the counter too.
+                launch {
+                    while (true) {
+                        delay(2_000)
+                        runCatching { MoyoungProtocol.decodeSteps(client.readCharacteristic(CrpUuids.SERVICE, CrpUuids.CHAR_STEPS)).steps }
+                            .getOrNull()?.let { s -> if (baseline == null) baseline = s; latest = s }
+                    }
+                },
+            )
+            suspend fun waitUnlessDone(ms: Long) {
+                val end = System.currentTimeMillis() + ms
+                while (!done() && System.currentTimeMillis() < end) delay(200)
+            }
+            var result = "stopped"
+            try {
+                var level = -1
+                while (!done() && System.currentTimeMillis() - t0 < SmartAlarm.MAX_WAKE_MS) {
+                    buzzes++
+                    var n = buzzes
+                    val st = escalation.first { s -> (n <= s.buzzes).also { if (!it) n -= s.buzzes } }
+                    if (st.level != level) { client.send(CrpProtocol.setVibration(st.level), null); level = st.level }
+                    _wake.value = WakeStatus("$reason · buzz $buzzes, level $level · steps ${walked()}/$stepGoal. Walk or shake your wrist to stop it.", true)
+                    client.send(CrpProtocol.findDevice(true), null)
+                    try {
+                        waitUnlessDone(st.onMs)
+                    } finally {
+                        withContext(NonCancellable) { runCatching { client.send(CrpProtocol.findDevice(false), null) } }
+                    }
+                    waitUnlessDone(st.offMs)
+                }
+                val secs = (System.currentTimeMillis() - t0) / 1000
+                result = when {
+                    walked() >= stepGoal -> "Stopped by ${walked()} steps after $secs s"
+                    removed -> "Stopped: band taken off after $secs s"
+                    else -> "Gave up after $secs s without steps"
+                }
+            } catch (e: CancellationException) {
+                result = "Stopped"
+                throw e
+            } catch (e: Exception) {
+                result = "Failed: ${e.message}"
+            } finally {
+                watchers.forEach { it.cancel() }
+                // Leave the band on 3 so its own alarms stay strong.
+                withContext(NonCancellable) { runCatching { client.send(CrpProtocol.setVibration(3), null) } }
+                _wake.value = WakeStatus("$reason · $result", false)
+                notifier.cancel(Notifier.ID_WAKE)
+                log.info("wake-up: $reason, $result, $buzzes buzzes")
+            }
+        }
+    }
+
+    fun stopWake() { wakeJob?.cancel(); smartJob?.cancel() }
+
+    private val _smartAlarm = MutableStateFlow(loadSmartAlarm())
+    val smartAlarm: StateFlow<SmartAlarmConfig> = _smartAlarm.asStateFlow()
+
+    private val _smartStatus = MutableStateFlow<String?>(null)
+    /** While a window runs: what the last check saw. */
+    val smartStatus: StateFlow<String?> = _smartStatus.asStateFlow()
+    private var smartJob: Job? = null
+
+    fun setSmartAlarm(c: SmartAlarmConfig) {
+        _smartAlarm.value = c
+        prefs.edit()
+            .putBoolean("sa_enabled", c.enabled).putInt("sa_hour", c.hour).putInt("sa_minute", c.minute)
+            .putInt("sa_window", c.window).putString("sa_days", SmartAlarm.encodeDays(c.days))
+            .apply()
+        com.bandprobe.app.SmartAlarmScheduler.schedule(appContext, c)
+    }
+
+    private fun loadSmartAlarm() = SmartAlarmConfig(
+        enabled = prefs.getBoolean("sa_enabled", false),
+        hour = prefs.getInt("sa_hour", 7),
+        minute = prefs.getInt("sa_minute", 0),
+        window = prefs.getInt("sa_window", 30).takeIf { it in SmartAlarm.WINDOWS } ?: 30,
+        days = SmartAlarm.decodeDays(prefs.getString("sa_days", null)) ?: SmartAlarmConfig().days,
+    )
+
+    /**
+     * The window before [target]: read today's minute log every [SmartAlarm.CHECK_MS] and wake
+     * as soon as it shows movement, else at [target]. [done] runs at the end (wake lock).
+     */
+    fun runSmartWindow(target: LocalDateTime, done: () -> Unit) {
+        if (smartJob?.isActive == true || wakeJob?.isActive == true) { done(); return }
+        smartJob = scope.launch {
+            try {
+                log.info("smart alarm: window until ${target.toLocalTime()}")
+                while (LocalDateTime.now(zone).isBefore(target)) {
+                    val now = LocalTime.now(zone)
+                    val seen = if (client.isReady && isCrp) runCatching { minuteMoving(now) }.getOrElse { log.warn("smart alarm check: ${it.message}"); null } else null
+                    _smartStatus.value = "${now.format(HM)}: " + when (seen) {
+                        true -> "moving, waking you"
+                        false -> "still, checking again in ${SmartAlarm.CHECK_MS / 60_000} min (latest ${target.toLocalTime()})"
+                        null -> "band not connected"
+                    }
+                    if (seen == true) { wakeUp("Smart alarm: moving at ${now.format(HM)}"); break }
+                    delay(minOf(SmartAlarm.CHECK_MS, java.time.Duration.between(LocalDateTime.now(zone), target).toMillis().coerceAtLeast(1_000)))
+                }
+                if (wakeJob?.isActive != true) {
+                    if (client.isReady && isCrp) wakeUp("Alarm ${target.toLocalTime()}")
+                    else notifier.postAlarmFallback(target.toLocalTime().format(HM))
+                }
+                wakeJob?.join()
+            } finally {
+                _smartStatus.value = null
+                done()
+            }
+        }
+    }
+
+    /** Reads the page of today's minute log holding [now] (and the one before at a page start). */
+    private suspend fun minuteMoving(now: LocalTime): Boolean {
+        val minute = now.hour * 60 + now.minute
+        val values = IntArray(1440)
+        val per = DayLog.MINUTES.slots / DayLog.MINUTES.pages
+        val pages = ((minute - SmartAlarm.LOOK).coerceAtLeast(0) / per)..(minute / per).coerceAtMost(DayLog.MINUTES.pages - 1)
+        for (page in pages) {
+            val q = CrpProtocol.queryMinuteLog(0, page)
+            val f = client.send(q, ResponseSpec.crp(q, 6_000)) ?: throw BandException("no reply")
+            val body = CrpProtocol.decodeLogPage(f, CrpCmd.QUERY_MINUTES, 2, per).body ?: continue
+            for (i in body.indices) values[page * per + i] = body[i].toInt() and 0xFF
+        }
+        return SmartAlarm.moving(values, minute)
+    }
 
     // ------------------------------------------------------------------ move reminder
 
@@ -828,7 +1052,9 @@ class HealthController(
             .putInt("h_move_minutes", s.moveMinutes)
             .putInt("h_sync_minutes", s.syncMinutes)
             .putBoolean("h_live_hr", s.liveHr)
-            .putBoolean("h_buzz_ig", s.buzzInstagram)
+            .putString("h_app_buzz", AppAlerts.encode(s.appBuzz))
+            .putBoolean("h_buzz_calls", s.buzzCalls)
+            .putBoolean("h_buzz_dnd", s.buzzFollowDnd)
             .putBoolean("h_buzz_msg_only", s.buzzMessagesOnly)
             .putBoolean("h_buzz_quiet", s.buzzQuietNight)
             .putBoolean("h_auto_reconnect", s.autoReconnect)
@@ -850,7 +1076,11 @@ class HealthController(
         startOnBoot = prefs.getBoolean("h_start_on_boot", true),
         syncMinutes = prefs.getInt("h_sync_minutes", 5).takeIf { it in HealthSettings.SYNC_CHOICES } ?: 5,
         liveHr = prefs.getBoolean("h_live_hr", false),
-        buzzInstagram = prefs.getBoolean("h_buzz_ig", false),
+        // The first version had one Instagram switch (two buzzes).
+        appBuzz = prefs.getString("h_app_buzz", null)?.let(AppAlerts::decode)
+            ?: if (prefs.getBoolean("h_buzz_ig", false)) mapOf(AppAlerts.INSTAGRAM to 2) else emptyMap(),
+        buzzCalls = prefs.getBoolean("h_buzz_calls", false),
+        buzzFollowDnd = prefs.getBoolean("h_buzz_dnd", true),
         buzzMessagesOnly = prefs.getBoolean("h_buzz_msg_only", true),
         buzzQuietNight = prefs.getBoolean("h_buzz_quiet", true),
     )

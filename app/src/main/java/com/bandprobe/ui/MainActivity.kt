@@ -3,6 +3,7 @@ package com.bandprobe.ui
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -31,6 +32,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        openTab.value = intent?.getStringExtra(EXTRA_TAB)
         setContent {
             val dark = isSystemInDarkTheme()
             val ctx = LocalContext.current
@@ -89,5 +91,16 @@ class MainActivity : ComponentActivity() {
 
     private fun hasPermissions() = requiredPermissions().all {
         ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        intent.getStringExtra(EXTRA_TAB)?.let { openTab.value = it }
+    }
+
+    companion object {
+        /** Tab to show, from a widget tap (Tab name, e.g. "SLEEP"). */
+        const val EXTRA_TAB = "tab"
+        val openTab = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
     }
 }

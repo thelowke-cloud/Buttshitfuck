@@ -58,6 +58,13 @@ fun HealthApp(
     requestNotifications: () -> Unit,
 ) {
     var tab by rememberSaveable { mutableStateOf(Tab.TODAY) }
+    // A widget tap asks for a tab.
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        MainActivity.openTab.collect { name ->
+            Tab.entries.firstOrNull { it.name == name }?.let { tab = it }
+            if (name != null) MainActivity.openTab.value = null
+        }
+    }
     Scaffold(
         bottomBar = {
             NavigationBar {

@@ -44,7 +44,6 @@ fun AlarmsScreen(vm: ProbeViewModel, goTo: (Tab) -> Unit) {
     val today by vm.health.today.collectAsState()
     val msg by vm.health.alarmMessage.collectAsState()
     val state by vm.client.state.collectAsState()
-    val results by vm.results.collectAsState()
     val ready = state == ConnState.Ready
     var editing by remember { mutableStateOf<BandAlarm?>(null) }
     val alarms = today.alarms.orEmpty().sortedWith(compareBy({ it.hour }, { it.minute }))
@@ -56,6 +55,7 @@ fun AlarmsScreen(vm: ProbeViewModel, goTo: (Tab) -> Unit) {
     ) {
         item { Text("Alarms", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold) }
         item { ConnectionBar(vm, goTo) }
+        item { SmartAlarmCard(vm, ready) }
         item {
             HealthCard("On the band", trailing = { TextButton(onClick = vm.health::refreshAlarms, enabled = ready) { Text("Refresh") } }) {
                 nextAlarmText(today.alarms)?.let { Text("Next: $it", style = MaterialTheme.typography.titleMedium) }
@@ -88,16 +88,16 @@ fun AlarmsScreen(vm: ProbeViewModel, goTo: (Tab) -> Unit) {
             )
         }
         item {
-            val wake = results[Action.WAKE]
+            val wake by vm.health.wake.collectAsState()
             HealthCard("Hard-to-ignore wake-up") {
                 Text(
-                    "The phone buzzes the band, gentle at first and then harder, until you walk 20 steps or take the band off. " +
-                        "For now it starts when you tap it; your Budík app will start it at alarm time.",
+                    "What the smart alarm does at wake time: the phone buzzes the band, gentle at first and then harder, " +
+                        "until you walk 20 steps or take the band off (or tap Stop).",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = { vm.wakeEscalating() }, enabled = ready && wake?.running != true) { Text("Try it now") }
-                    if (wake?.running == true) OutlinedButton(onClick = { vm.cancel(Action.WAKE) }) { Text("Stop") }
+                    Button(onClick = { vm.health.wakeUp("Test") }, enabled = ready && wake?.running != true) { Text("Try it now") }
+                    if (wake?.running == true) OutlinedButton(onClick = vm.health::stopWake) { Text("Stop") }
                 }
                 wake?.let { Text(it.text, style = MaterialTheme.typography.bodySmall) }
             }
@@ -164,6 +164,88 @@ private fun AlarmDialog(alarm: BandAlarm, isNew: Boolean, onDismiss: () -> Unit,
         confirmButton = {
             TextButton(enabled = days.isNotEmpty(), onClick = { onSave(alarm.copy(hour = tp.hour, minute = tp.minute, days = days, enabled = true)) }) { Text("Save") }
         },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+/**
+ * The phone-driven smart alarm: wakes you up to [com.bandprobe.health.SmartAlarmConfig.window]
+ * minutes early when the band's minute log shows you moving, at the latest at the set time.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SmartAlarmCard(vm: ProbeViewModel, ready: Boolean) {
+    val c by vm.health.smartAlarm.collectAsState()
+    val status by vm.health.smartStatus.collectAsState()
+    val wake by vm.health.wake.collectAsState()
+    var picking by remember { mutableStateOf(false) }
+    val next = com.bandprobe.health.SmartAlarm.nextTarget(java.time.LocalDateTime.now(), c)
+    HealthCard("Smart alarm", trailing = { Switch(checked = c.enabled, onCheckedChange = { vm.health.setSmartAlarm(c.copy(enabled = it)) }) }) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f).clickable { picking = true }) {
+                Text(
+                    "%02d:%02d".format(c.hour, c.minute),
+                    fontSize = 36.sp,
+                    fontWeight = FontWeight.Light,
+                    color = if (c.enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    if (c.window == 0) "${daysText(c.days)} · at this time" else "${daysText(c.days)} · up to ${c.window} min earlier if you're stirring",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+        }
+        Text("Wake me early by up to", style = MaterialTheme.typography.labelLarge)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            com.bandprobe.health.SmartAlarm.WINDOWS.forEach { w ->
+                FilterChip(selected = c.window == w, onClick = { vm.health.setSmartAlarm(c.copy(window = w)) }, label = { Text(if (w == 0) "Exact" else "$w min") })
+            }
+        }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            DayOfWeek.entries.forEach { d ->
+                FilterChip(
+                    selected = d in c.days,
+                    onClick = { vm.health.setSmartAlarm(c.copy(days = if (d in c.days) c.days - d else c.days + d)) },
+                    label = { Text(d.getDisplayName(TextStyle.SHORT, Locale.getDefault()).take(2)) },
+                )
+            }
+        }
+        if (c.enabled && next != null) {
+            val start = com.bandprobe.health.SmartAlarm.windowStart(next, c)
+            val day = next.dayOfWeek.getDisplayName(TextStyle.FULL, Locale.getDefault())
+            Text(
+                if (c.window == 0) "Next: $day ${next.toLocalTime()}" else "Next: $day, watching from ${start.toLocalTime()}, latest ${next.toLocalTime()}",
+                style = MaterialTheme.typography.titleSmall,
+            )
+        } else if (c.enabled) {
+            Text("Pick at least one day.", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        }
+        status?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+        if (wake?.running == true || status != null) OutlinedButton(onClick = vm.health::stopWake) { Text("Stop") }
+        Text(
+            "Keep Band Probe connected overnight (background on). During the window the phone reads the band's minute-by-minute " +
+                "movement every 2 minutes; 2 restless minutes out of 5 count as lighter sleep. If the band isn't connected at " +
+                "the time, the phone rings instead.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (!ready && c.enabled) Text("Band not connected right now.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+    }
+    if (picking) TimeDialog(c.hour, c.minute, onDismiss = { picking = false }) { h, m ->
+        vm.health.setSmartAlarm(c.copy(hour = h, minute = m, enabled = true))
+        picking = false
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun TimeDialog(hour: Int, minute: Int, onDismiss: () -> Unit, onSave: (Int, Int) -> Unit) {
+    val tp = rememberTimePickerState(initialHour = hour, initialMinute = minute, is24Hour = true)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Latest wake-up time") },
+        text = { TimeInput(state = tp) },
+        confirmButton = { TextButton(onClick = { onSave(tp.hour, tp.minute) }) { Text("Save") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
 }

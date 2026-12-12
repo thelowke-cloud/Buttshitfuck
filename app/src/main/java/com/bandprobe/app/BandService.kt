@@ -137,5 +137,6 @@ class BootReceiver : BroadcastReceiver() {
         val hub = context.hub
         val s = hub.health.settings.value
         if (s.background && s.startOnBoot) hub.startService()
+        SmartAlarmScheduler.schedule(context, hub.health.smartAlarm.value)
     }
 }
