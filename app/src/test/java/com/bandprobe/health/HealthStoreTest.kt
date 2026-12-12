@@ -80,8 +80,8 @@ class HealthStoreTest {
     @Test fun pastDayIsCompleteOnlyIfWrittenAfterIt() {
         val s = HealthStore(tmp.root)
         val zone = java.time.ZoneId.of("Europe/Prague")
-        s.saveLog(DayLog.HRV, day, IntArray(576).also { it[384] = 45 })
-        val f = java.io.File(tmp.root, "hrv/$day.csv")
+        s.saveLog(DayLog.HRV, day, IntArray(288).also { it[192] = 45 })
+        val f = java.io.File(tmp.root, "${DayLog.HRV.dir}/$day.csv")
         f.setLastModified(day.atTime(20, 0).atZone(zone).toInstant().toEpochMilli())
         assertEquals(false, s.isComplete(DayLog.HRV, day, zone))
         f.setLastModified(day.plusDays(1).atTime(7, 0).atZone(zone).toInstant().toEpochMilli())

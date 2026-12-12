@@ -328,4 +328,37 @@ class CrpProtocolTest {
         assertThrows(IllegalArgumentException::class.java) { CrpProtocol.setUserInfo(CrpProtocol.Profile(180, 75, 30, 2, 75)) }
         assertThrows(IllegalArgumentException::class.java) { CrpProtocol.setUserInfo(CrpProtocol.Profile(250, 75, 30, 0, 75)) }
     }
+
+    // ------------------------------------------------------------ band sleep record (made-up times)
+
+    private fun le32(v: Long) = byteArrayOf(v.toByte(), (v shr 8).toByte(), (v shr 16).toByte(), (v shr 24).toByte())
+    private fun bandTs(t: LocalDateTime) = t.toEpochSecond(java.time.ZoneOffset.ofHours(8))
+
+    @Test fun sleepSessionUsesTheSetTimeClock() {
+        val start = LocalDateTime.of(2026, 1, 5, 23, 40)
+        val end = LocalDateTime.of(2026, 1, 6, 7, 15)
+        val p = ByteArray(4) + le32(bandTs(start)) + le32(bandTs(end)) + byteArrayOf(0)
+        assertEquals(13, p.size)
+        assertEquals(CrpProtocol.BandSleep(start, end), CrpProtocol.decodeSleepSession(p))
+        // setTime writes the same number for the same clock time
+        val st = CrpProtocol.setTime(start).payload
+        assertEquals(le32(bandTs(start)).toList(), st.copyOfRange(0, 4).toList())
+    }
+
+    @Test fun emptySleepSessionIsNull() {
+        assertNull(CrpProtocol.decodeSleepSession(ByteArray(13)))
+        assertNull(CrpProtocol.decodeSleepSession(ByteArray(12)))
+    }
+
+    @Test fun sleepStartListKeepsNonEmptySlots() {
+        val t = LocalDateTime.of(2026, 1, 5, 23, 40)
+        val p = ByteArray(116) + le32(bandTs(t))
+        assertEquals(listOf(t), CrpProtocol.decodeSleepStarts(p))
+        assertEquals(emptyList<LocalDateTime>(), CrpProtocol.decodeSleepStarts(ByteArray(120)))
+    }
+
+    @Test fun hrvLogValuesAreLittleEndianU16() {
+        val body = byteArrayOf(0x27, 0, 0x34, 0, 0x2C, 0x01, 0, 0)
+        assertEquals(listOf(39, 52, 300, 0), CrpProtocol.decodeU16Le(body).toList())
+    }
 }

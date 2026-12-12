@@ -32,8 +32,9 @@ import java.util.UUID
  *   - HR 1/9 and find 9/2 are the same bytes as below. Find was sent on, then off 3.5 s later.
  *   - Vibration strength is 9/0 (second capture, 18:47): [01] query -> [01, level]; [00, level]
  *     set (no reply). Da Halo moved it from 2 to 3 and the band kept 3.
- *   - Da Halo never sent 2/14 (ring sleep). Its sync polls 7/4, 7/7, 7/8 (all zeros: no night
- *     recorded yet), so the LC116's sleep format is still unknown.
+ *   - Da Halo never sent 2/14 (ring sleep). Its sync polls 7/4, 7/7, 7/8. After the first
+ *     recorded night 7/7 held the sleep's start and end (see decodeSleepSession); 7/8, maybe the
+ *     stages, stayed zeros.
  *
  * SAFETY: only the (group, cmd) pairs in [CrpCmd.ALLOWED] can be encoded. Group 3 also holds
  * factory reset (3/0), shutdown (3/1) and restart (3/14); those are named for the log only and
@@ -69,7 +70,7 @@ object CrpCmd {
     const val QUERY_SUPPORT_SPO2 = 37      // 2/37  -> 0 none, 1 sleep, 2 timing
     // Read-only history queries Da Halo's sync sends (captures 2026-12-11). Meanings are guesses.
     const val QUERY_DAY_SUMMARY = 13       // 2/13  [day 0..6] -> [day, 16 B]; first u32 LE grows like steps
-    const val QUERY_TIMING_HRV = 16        // 2/16  [day, page 0..3] -> [day, page, 144 x value]; 2.5-min slots, values every 30 min (HRV?)
+    const val QUERY_TIMING_HRV = 16        // 2/16  [day, page 0..3] -> [day, page, 72 x u16 LE]; one value per 5 min (filled every 5 or 30 min, see 1/7)
     const val QUERY_HALF_HOURS = 18        // 2/18  [day 0..6] -> [day, 48 x u16 LE]; one per half hour, not steps
     const val QUERY_MINUTES = 19           // 2/19  [day, page 0..7] -> [day, page, 180 x byte]; one per minute (activity?)
     const val QUERY_FEATURES = 29          // 2/29  -> 20 B list 01 02 03 … (feature list?)
@@ -81,9 +82,9 @@ object CrpCmd {
     const val ALARM = 1                    // 9/1   [03] list -> [03, n, n x 8]; [00, body(8)] set -> list
     const val QUERY_FW_HASH = 4            // 3/4
     const val GROUP_SLEEP7 = 7
-    const val SLEEP_LIST = 4               // 7/4   (Da Halo sync; 38 B of zeros with no night recorded)
-    const val SLEEP_7_7 = 7                // 7/7   (13 B)
-    const val SLEEP_7_8 = 8                // 7/8   (38 B)
+    const val SLEEP_LIST = 4               // 7/4   -> 30 x u32 sleep start times, newest last (pushed by the band when a sleep ends)
+    const val SLEEP_7_7 = 7                // 7/7   -> [u32 ?] [u32 start] [u32 end] [u8 ?]: the latest sleep
+    const val SLEEP_7_8 = 8                // 7/8   (40 B, zeros so far: stage details?)
 
     const val VIBRATION = 0                // 9/0   [01] query -> [01, level]; [00, level] set
     const val VIB_OP_SET = 0
@@ -294,6 +295,32 @@ object CrpProtocol {
         return Command(cmd, ByteArray(0), "SLEEP 7/$cmd", CrpCmd.GROUP_SLEEP7)
     }
 
+    /** A band timestamp (same encoding as [setTime]: local time written as if it were GMT+8). */
+    fun bandTime(ts: Long): LocalDateTime = LocalDateTime.ofEpochSecond(ts, 0, ZoneOffset.ofHours(8))
+
+    private fun u32(b: ByteArray, i: Int): Long =
+        (b[i].toLong() and 0xFF) or ((b[i + 1].toLong() and 0xFF) shl 8) or ((b[i + 2].toLong() and 0xFF) shl 16) or ((b[i + 3].toLong() and 0xFF) shl 24)
+
+    /** The band's own sleep session (7/7), first seen 12 Dec after a night: start and end of the sleep. */
+    data class BandSleep(val start: LocalDateTime, val end: LocalDateTime)
+
+    /**
+     * 7/7 reply, 13 bytes: [u32 ? (0)] [u32 start] [u32 end] [u8 ? (0)], times as in [bandTime].
+     * All zeros until the band has recorded a night. It filled in when the sleep ended
+     * (00:09 -> 09:30, matching the minute log: still from 00:09, moving from 09:28).
+     */
+    fun decodeSleepSession(payload: ByteArray): BandSleep? {
+        if (payload.size != 13) return null
+        val start = u32(payload, 4)
+        val end = u32(payload, 8)
+        if (start == 0L || end <= start || end - start > 20 * 3600) return null
+        return BandSleep(bandTime(start), bandTime(end))
+    }
+
+    /** 7/4 reply: 30 x u32 slots, sleep start times, newest last; 0 = empty. */
+    fun decodeSleepStarts(payload: ByteArray): List<LocalDateTime> =
+        (0 until payload.size / 4).map { u32(payload, it * 4) }.filter { it != 0L }.map(::bandTime)
+
     fun queryTimingHrState() = Command(CrpCmd.QUERY_TIMING_HR_STATE, ByteArray(0), "HR monitor interval?", CrpCmd.GROUP_HISTORY)
     fun querySupportSpO2() = Command(CrpCmd.QUERY_SUPPORT_SPO2, ByteArray(0), "SpO2 support?", CrpCmd.GROUP_HISTORY)
     fun queryTimingHr(day: Int, frameIndex: Int) = Command(
@@ -430,7 +457,11 @@ object CrpProtocol {
         return Command(CrpCmd.QUERY_DAY_SUMMARY, byteArrayOf(day.toByte()), "day summary day $day", CrpCmd.GROUP_HISTORY)
     }
 
-    /** 2/16 [day, page]: 4 pages x 144 slots of 2.5 min. Da Halo asks days 0..6, pages 0..3. */
+    /** 2/16 [day, page]: 4 pages x 72 u16 LE values, one per 5 min. Da Halo asks days 0..6, pages 0..3. */
+    /** Little-endian u16 values, as in the 2/16 HRV log. */
+    fun decodeU16Le(body: ByteArray): IntArray =
+        IntArray(body.size / 2) { (body[2 * it].toInt() and 0xFF) or ((body[2 * it + 1].toInt() and 0xFF) shl 8) }
+
     fun queryHrvLog(day: Int, page: Int): Command {
         require(day in 0..6 && page in 0..3) { "day 0..6, page 0..3 (as captured)" }
         return Command(CrpCmd.QUERY_TIMING_HRV, byteArrayOf(day.toByte(), page.toByte()), "HRV log day $day page $page", CrpCmd.GROUP_HISTORY)

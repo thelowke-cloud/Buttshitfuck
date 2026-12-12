@@ -20,7 +20,8 @@ data class Measurement(val metric: Metric, val at: Instant, val value: Int)
  * (the log only grows during the day); otherwise the newest reading replaces the old one.
  */
 enum class DayLog(val dir: String, val slots: Int, val mergeNonZero: Boolean, val title: String, val pages: Int) {
-    HRV("hrv", 576, true, "HRV? (2/16, 2.5-min slots)", 4),
+    // "hrv5": the older "hrv" files held the raw bytes of this log (two per value) and are ignored.
+    HRV("hrv5", 288, true, "HRV (2/16, 5-min slots)", 4),
     MINUTES("minutes", 1440, true, "Per-minute log (2/19)", 8),
     HALF_HOURS("halfhours", 48, false, "Half-hour log (2/18)", 1),
     SUMMARY("summary", 16, false, "Day summary (2/13, raw bytes)", 1),

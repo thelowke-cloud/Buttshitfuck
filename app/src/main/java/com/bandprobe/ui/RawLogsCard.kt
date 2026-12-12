@@ -39,9 +39,9 @@ fun RawLogsCard(vm: ProbeViewModel) {
             }
         }
 
-        // 2/16: 576 slots of 2.5 min; values every 30 min. Fold to half hours so the line connects.
-        Text("HRV? (2/16)", style = MaterialTheme.typography.labelLarge)
-        val hrv = raw.hrv?.let { a -> IntArray(48) { b -> (0 until 12).map { a[b * 12 + it] }.firstOrNull { it > 0 } ?: 0 } }
+        // 2/16: 288 five-minute values (u16).
+        Text("HRV (2/16, every 5 min)", style = MaterialTheme.typography.labelLarge)
+        val hrv = raw.hrv
         if (hrv != null && hrv.any { it > 0 }) {
             val v = hrv.filter { it > 0 }
             Text("${v.size} values, ${v.min()}–${v.max()}, average ${v.average().toInt()}, latest ${v.last()}  (ms if it is HRV)", style = MaterialTheme.typography.bodySmall)

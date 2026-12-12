@@ -23,7 +23,7 @@ class SleepTest {
                 else -> 0x80 or awake
             }
         }
-        return Night(date, m, IntArray(192), IntArray(384))
+        return Night(date, m, IntArray(192), IntArray(192))
     }
 
     @Test fun joinTakesEveningOfPreviousDayAndMorningOfDay() {
@@ -72,7 +72,7 @@ class SleepTest {
     }
 
     @Test fun noDataNoSleep() {
-        val n = Night(date, IntArray(NIGHT_MINUTES), IntArray(192), IntArray(384))
+        val n = Night(date, IntArray(NIGHT_MINUTES), IntArray(192), IntArray(192))
         assertFalse(n.hasData)
         assertNull(SleepEstimator.estimate(n, after))
     }
@@ -126,5 +126,24 @@ class SleepTest {
         assertTrue(HealthSettings.livePaused(7))
         assertFalse(HealthSettings.livePaused(8))
         assertFalse(HealthSettings.livePaused(21))
+    }
+
+    @Test fun bandRecordSetsStartAndEnd() {
+        // Estimate alone would say ~23:00; the band says 23:20 to 06:50.
+        val band = com.bandprobe.band.CrpProtocol.BandSleep(LocalDateTime.of(2026, 12, 11, 23, 20), LocalDateTime.of(2026, 12, 12, 6, 50))
+        val n = night(180, 660, wakeups = listOf(420 until 430)).copy(band = band)
+        val e = SleepEstimator.estimate(n, after)!!
+        assertTrue(e.fromBand)
+        assertEquals(200, e.onset)
+        assertEquals(650, e.wake)
+        assertTrue("awake ${e.awakeMin}", e.awakeMin in 10..25)
+        assertEquals(450, e.asleepMin + e.awakeMin)
+    }
+
+    @Test fun bandRecordIsMatchedToItsNight() {
+        val rec = com.bandprobe.band.CrpProtocol.BandSleep(LocalDateTime.of(2026, 12, 11, 23, 20), LocalDateTime.of(2026, 12, 12, 6, 50))
+        val none: (LocalDate) -> IntArray? = { null }
+        assertEquals(rec, Night.of(date, none, none, none, listOf(rec)).band)
+        assertNull(Night.of(date.plusDays(1), none, none, none, listOf(rec)).band)
     }
 }

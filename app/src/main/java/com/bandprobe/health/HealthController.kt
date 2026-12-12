@@ -162,7 +162,16 @@ class HealthController(
     )
 
     /** The night that ends on the morning of [date], from the stored logs. Reads files: call off the main thread. */
-    fun night(date: LocalDate): Night = Night.of(date, { store.log(DayLog.MINUTES, it) }, store::hrDay, { store.log(DayLog.HRV, it) })
+    fun night(date: LocalDate): Night = Night.of(date, { store.log(DayLog.MINUTES, it) }, store::hrDay, { store.log(DayLog.HRV, it) }, bandSleeps())
+
+    /** Every sleep the band reported (7/7 replies kept in sleep_raw.txt), oldest first, no repeats. */
+    fun bandSleeps(): List<CrpProtocol.BandSleep> =
+        store.sleepRaw().mapNotNull { line ->
+            val p = line.split(' ', limit = 3)
+            if (p.size < 3 || p[1] != "7/7") return@mapNotNull null
+            val bytes = runCatching { p[2].trim().split(' ').map { it.toInt(16).toByte() }.toByteArray() }.getOrNull() ?: return@mapNotNull null
+            CrpProtocol.decodeSleepSession(bytes)
+        }.distinctBy { it.start }
 
     /** Non-empty replies to the band's own sleep queries (7/x), kept until their format is decoded. */
     fun sleepRaw(): List<String> = store.sleepRaw()
@@ -426,8 +435,14 @@ class HealthController(
                     if (page !in wanted) continue
                     val q = if (kind == DayLog.HRV) CrpProtocol.queryHrvLog(day, page) else CrpProtocol.queryMinuteLog(day, page)
                     val f = client.send(q, ResponseSpec.crp(q, 6_000)) ?: throw BandException("no reply")
-                    val body = CrpProtocol.decodeLogPage(f, cmd, 2, size).body ?: return
-                    for (i in body.indices) values[page * size + i] = body[i].toInt() and 0xFF
+                    if (kind == DayLog.HRV) {
+                        // 72 x u16 LE per page (144 bytes): one value per 5 minutes.
+                        val body = CrpProtocol.decodeLogPage(f, cmd, 2, size * 2).body ?: return
+                        CrpProtocol.decodeU16Le(body).copyInto(values, page * size)
+                    } else {
+                        val body = CrpProtocol.decodeLogPage(f, cmd, 2, size).body ?: return
+                        for (i in body.indices) values[page * size + i] = body[i].toInt() and 0xFF
+                    }
                 }
             }
             DayLog.HALF_HOURS -> {

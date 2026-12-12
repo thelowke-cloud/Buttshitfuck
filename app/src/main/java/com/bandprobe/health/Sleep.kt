@@ -1,5 +1,7 @@
 package com.bandprobe.health
 
+import com.bandprobe.band.CrpProtocol
+import java.time.Duration
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.LocalTime
@@ -30,8 +32,10 @@ data class Night(
     val minutes: IntArray,
     /** 192 five-minute HR slots, bpm, 0 = none. */
     val hr: IntArray,
-    /** 384 two-and-a-half-minute HRV slots, 0 = none. */
+    /** 192 five-minute HRV slots, 0 = none. */
     val hrv: IntArray,
+    /** The band's own record of this night's sleep (7/7), if it made one. */
+    val band: CrpProtocol.BandSleep? = null,
 ) {
     val start: LocalDateTime get() = date.minusDays(1).atTime(20, 0)
     val hasData: Boolean get() = minutes.any { it != 0 } || hr.any { it > 0 }
@@ -44,13 +48,22 @@ data class Night(
          * Joins the evening part of the previous day's logs (20:00–24:00) with the morning part
          * of [date]'s (00:00–12:00). Missing days count as no data.
          */
-        fun of(date: LocalDate, minutesOf: (LocalDate) -> IntArray?, hrOf: (LocalDate) -> IntArray?, hrvOf: (LocalDate) -> IntArray?): Night {
+        fun of(
+            date: LocalDate,
+            minutesOf: (LocalDate) -> IntArray?,
+            hrOf: (LocalDate) -> IntArray?,
+            hrvOf: (LocalDate) -> IntArray?,
+            bandSleeps: List<CrpProtocol.BandSleep> = emptyList(),
+        ): Night {
             val prev = date.minusDays(1)
+            val from = prev.atTime(20, 0)
+            val to = date.atTime(12, 0)
             return Night(
                 date,
                 join(minutesOf(prev), minutesOf(date), 1440),
                 join(hrOf(prev), hrOf(date), 288),
-                join(hrvOf(prev), hrvOf(date), 576),
+                join(hrvOf(prev), hrvOf(date), 288),
+                bandSleeps.filter { it.start >= from && it.start < to }.maxByOrNull { Duration.between(it.start, it.end) },
             )
         }
 
@@ -72,6 +85,8 @@ data class SleepEstimate(
     val wake: Int,
     val asleepMin: Int,
     val awakeMin: Int,
+    /** Start and end come from the band's own sleep record, not from this estimate. */
+    val fromBand: Boolean = false,
     /** The night isn't over yet and the sleep reaches the newest data: you may still be asleep. */
     val ongoing: Boolean,
     val lowestHr: Int?,
@@ -116,6 +131,7 @@ object SleepEstimator {
      */
     fun estimate(night: Night, now: LocalDateTime = LocalDateTime.now()): SleepEstimate? {
         val s = still(night.minutes)
+        night.band?.let { b -> return fromBand(night, b, s) }
         var best: Triple<Int, Int, Int>? = null // start, end (exclusive), still count
         var start = -1
         var end = -1
@@ -141,6 +157,25 @@ object SleepEstimator {
         return SleepEstimate(
             onset = on, wake = off, asleepMin = asleep, awakeMin = (off - on) - asleep,
             ongoing = now < night.timeAt(NIGHT_MINUTES) && lastData < off + 5,
+            lowestHr = hrIn.minOrNull(),
+            avgHr = hrIn.takeIf { it.isNotEmpty() }?.average()?.toInt(),
+            avgHrv = hrvIn.takeIf { it.isNotEmpty() }?.average()?.toInt(),
+        )
+    }
+
+    /**
+     * The band's start and end; awake = minutes inside them that weren't still (with data). If
+     * the band's record goes past the night's 12:00 end it is cut there.
+     */
+    private fun fromBand(night: Night, b: CrpProtocol.BandSleep, s: BooleanArray): SleepEstimate {
+        val on = Duration.between(night.start, b.start).toMinutes().toInt().coerceIn(0, NIGHT_MINUTES)
+        val off = Duration.between(night.start, b.end).toMinutes().toInt().coerceIn(on, NIGHT_MINUTES)
+        val awake = (on until off).count { !s[it] && night.minutes[it] != 0 }
+        val hrIn = slotsIn(night.hr, on, off).filter { it > 0 }
+        val hrvIn = slotsIn(night.hrv, on, off).filter { it > 0 }
+        return SleepEstimate(
+            onset = on, wake = off, asleepMin = (off - on) - awake, awakeMin = awake,
+            fromBand = true, ongoing = false,
             lowestHr = hrIn.minOrNull(),
             avgHr = hrIn.takeIf { it.isNotEmpty() }?.average()?.toInt(),
             avgHrv = hrvIn.takeIf { it.isNotEmpty() }?.average()?.toInt(),

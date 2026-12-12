@@ -120,8 +120,9 @@ fun SleepScreen(vm: ProbeViewModel, goTo: (Tab) -> Unit) {
         item { StagesCard(vm, reloadKey = today.lastSync) }
         item {
             Text(
-                "Times and durations are an estimate from the band's per-minute movement log " +
-                    "(still for 11 min = asleep, wake-ups under ${SleepEstimator.MAX_GAP} min don't end the night). " +
+                "Fell asleep / woke up come from the band's own sleep record when it has one (\"from the band\"), " +
+                    "otherwise from its per-minute movement log (still for 11 min = asleep). Awake time is the minutes " +
+                    "you moved in between. " +
                     "Nights run 20:00–12:00 and are named after the morning.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -154,7 +155,8 @@ private fun NightView(vm: ProbeViewModel, date: LocalDate, reloadKey: Any?) {
                 est != null -> {
                     Text(
                         "Fell asleep ${night.timeAt(est.onset).format(HM)}  ·  " +
-                            if (est.ongoing) "still asleep? (latest data ${night.timeAt(est.wake).format(HM)})" else "woke up ${night.timeAt(est.wake).format(HM)}",
+                            (if (est.ongoing) "still asleep? (latest data ${night.timeAt(est.wake).format(HM)})" else "woke up ${night.timeAt(est.wake).format(HM)}") +
+                            (if (est.fromBand) "  (from the band)" else "  (estimate)"),
                         style = MaterialTheme.typography.bodyMedium,
                     )
                     StatGrid(
@@ -398,9 +400,15 @@ private fun SleepWindows(list: List<Pair<LocalDate, SleepEstimate?>>, open: (Loc
 @Composable
 private fun StagesCard(vm: ProbeViewModel, reloadKey: Any?) {
     val raw by produceState<List<String>>(emptyList(), reloadKey) { value = withContext(Dispatchers.IO) { vm.health.sleepRaw() } }
+    val sessions by produceState(emptyList<com.bandprobe.band.CrpProtocol.BandSleep>(), reloadKey) { value = withContext(Dispatchers.IO) { vm.health.bandSleeps() } }
     HealthCard("Sleep stages (awake · REM · light · deep)") {
+        val last = sessions.lastOrNull()
         Text(
-            if (raw.isEmpty())
+            if (last != null)
+                "The band recorded ${sessions.size} night(s), latest ${last.start.format(HM)} → ${last.end.format(HM)} on ${last.end.format(DAY_MONTH)}. " +
+                    "Its stage details aren't readable yet (that reply is still all zeros): a bug report taken while Da Halo shows " +
+                    "the sleep screen should show how Da Halo asks for them."
+            else if (raw.isEmpty())
                 "The band works out stages by itself, but it hasn't recorded a night yet (its sleep replies are all zeros). " +
                     "The app keeps checking every sync."
             else
