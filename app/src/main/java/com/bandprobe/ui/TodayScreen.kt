@@ -292,6 +292,7 @@ private fun SettingsCard(vm: ProbeViewModel, notificationsOk: Boolean, requestNo
             vm.health.updateSettings { it.copy(moveMinutes = v) }
         }
         Text("Fires when you took fewer than ${HealthSettings.MOVE_MIN_STEPS} steps in that time.", style = MaterialTheme.typography.bodySmall)
+        InstagramSection(vm)
         Choice("High heart-rate alert", listOf(0, 110, 120, 140, 160), s.hrHigh, { if (it == 0) "Off" else "≥ $it" }) { v ->
             vm.health.updateSettings { it.copy(hrHigh = v) }
         }
@@ -416,3 +417,49 @@ private fun NumberField(label: String, value: String, modifier: Modifier, onChan
         modifier = modifier,
     )
 }
+
+/** Buzz the band for Instagram messages: toggle, Notification access, options and the last one seen. */
+@Composable
+private fun InstagramSection(vm: ProbeViewModel) {
+    val s by vm.health.settings.collectAsState()
+    val last by vm.health.lastAppAlert.collectAsState()
+    val ctx = LocalContext.current
+    var access by remember { mutableStateOf(listenerAllowed(ctx)) }
+    androidx.lifecycle.compose.LifecycleResumeEffect(Unit) {
+        access = listenerAllowed(ctx)
+        onPauseOrDispose { }
+    }
+    HorizontalDivider()
+    Toggle("Buzz the band for Instagram messages", s.buzzInstagram) { v -> vm.health.updateSettings { it.copy(buzzInstagram = v) } }
+    if (!s.buzzInstagram) return
+    if (!access) {
+        Text(
+            "Band Probe needs Notification access to see that Instagram posted something. It only looks at which app " +
+                "and what kind of notification, never the text, and nothing leaves the phone.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Text(
+            "If Android says it's a restricted setting: Settings → Apps → Band Probe → ⋮ → Allow restricted settings, then try again.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Button(onClick = {
+            val i = Intent(android.provider.Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+            runCatching { ctx.startActivity(i) }
+        }) { Text("Allow notification access") }
+    } else {
+        Text("✅ Notification access allowed.", style = MaterialTheme.typography.bodySmall)
+    }
+    Toggle("Only direct messages", s.buzzMessagesOnly) { v -> vm.health.updateSettings { it.copy(buzzMessagesOnly = v) } }
+    Toggle("Quiet from 22:00 to 08:00", s.buzzQuietNight) { v -> vm.health.updateSettings { it.copy(buzzQuietNight = v) } }
+    Text(
+        "Two short buzzes, at most one every ${com.bandprobe.health.AppAlerts.COOLDOWN_MS / 1000} s. Only while the band is connected.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    OutlinedButton(onClick = { vm.health.testAppBuzz() }) { Text("Try the buzz") }
+    last?.let { Text("Last: $it", style = MaterialTheme.typography.bodySmall) }
+}
+
+private fun listenerAllowed(ctx: android.content.Context): Boolean =
+    androidx.core.app.NotificationManagerCompat.getEnabledListenerPackages(ctx).contains(ctx.packageName)

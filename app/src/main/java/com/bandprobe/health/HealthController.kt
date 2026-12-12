@@ -95,6 +95,12 @@ data class HealthSettings(
     val syncMinutes: Int = 5,
     /** Keep the band measuring heart rate all the time (restarting 1/9 01), except at night. */
     val liveHr: Boolean = false,
+    /** Buzz the band for Instagram notifications (needs Notification access). */
+    val buzzInstagram: Boolean = false,
+    /** Only for direct messages, not likes, comments or follows. */
+    val buzzMessagesOnly: Boolean = true,
+    /** Not from 22:00 to 08:00. */
+    val buzzQuietNight: Boolean = true,
 ) {
     companion object {
         const val MOVE_MIN_STEPS = 50
@@ -743,6 +749,32 @@ class HealthController(
         }
     }
 
+    // ------------------------------------------------------------------ app notifications
+
+    private var lastAppBuzzMs = 0L
+    private val _lastAppAlert = MutableStateFlow<String?>(null)
+    /** "15:52 Instagram message → buzzed", for the settings card. */
+    val lastAppAlert: StateFlow<String?> = _lastAppAlert.asStateFlow()
+
+    /** Called by [com.bandprobe.app.AlertListener] on the main thread. */
+    fun onAppNotification(p: AppAlerts.Posted) {
+        val now = System.currentTimeMillis()
+        var d = AppAlerts.decide(p, _settings.value, LocalTime.now(zone).hour, now, lastAppBuzzMs)
+        if (d == AppAlerts.Decision.Buzz && (!client.isReady || !isCrp)) d = AppAlerts.Decision.Skip("band not connected")
+        if (d == AppAlerts.Decision.Buzz && buzzJob?.isActive == true) d = AppAlerts.Decision.Skip("band already buzzing")
+        val what = if (AppAlerts.isMessage(p)) "message" else "notification"
+        if (_settings.value.buzzInstagram) {
+            log.info("Instagram $what (channel ${p.channelId}, category ${p.category}) -> ${d.text}")
+            _lastAppAlert.value = "${LocalTime.now(zone).format(HM)} Instagram $what → " + if (d == AppAlerts.Decision.Buzz) "buzzed" else d.text
+        }
+        if (d != AppAlerts.Decision.Buzz) return
+        lastAppBuzzMs = now
+        buzzOnce { buzz(700); delay(350); buzz(700) }
+    }
+
+    /** Two short buzzes from the settings card, to feel what a message will be like. */
+    fun testAppBuzz() = buzzOnce { buzz(700); delay(350); buzz(700) }
+
     // ------------------------------------------------------------------ move reminder
 
     /**
@@ -796,6 +828,9 @@ class HealthController(
             .putInt("h_move_minutes", s.moveMinutes)
             .putInt("h_sync_minutes", s.syncMinutes)
             .putBoolean("h_live_hr", s.liveHr)
+            .putBoolean("h_buzz_ig", s.buzzInstagram)
+            .putBoolean("h_buzz_msg_only", s.buzzMessagesOnly)
+            .putBoolean("h_buzz_quiet", s.buzzQuietNight)
             .putBoolean("h_auto_reconnect", s.autoReconnect)
             .putBoolean("h_background", s.background)
             .putBoolean("h_start_on_boot", s.startOnBoot)
@@ -815,6 +850,9 @@ class HealthController(
         startOnBoot = prefs.getBoolean("h_start_on_boot", true),
         syncMinutes = prefs.getInt("h_sync_minutes", 5).takeIf { it in HealthSettings.SYNC_CHOICES } ?: 5,
         liveHr = prefs.getBoolean("h_live_hr", false),
+        buzzInstagram = prefs.getBoolean("h_buzz_ig", false),
+        buzzMessagesOnly = prefs.getBoolean("h_buzz_msg_only", true),
+        buzzQuietNight = prefs.getBoolean("h_buzz_quiet", true),
     )
 
     fun hrDay(date: LocalDate): IntArray? = store.hrDay(date)
@@ -824,6 +862,7 @@ class HealthController(
     companion object {
         /** The band's clock: same zone the Lab "Set time" uses. */
         val TIME_ZONE: ZoneId = ZoneId.of("Europe/Prague")
+        private val HM: java.time.format.DateTimeFormatter = java.time.format.DateTimeFormatter.ofPattern("HH:mm")
         private const val PREF_GOAL_DAY = "h_goal_notified_day"
         private const val PREF_BATTERY_WARNED = "h_battery_warned"
         private const val PREF_FEATURES = "h_features_2_29"
