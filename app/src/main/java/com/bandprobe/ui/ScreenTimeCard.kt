@@ -70,13 +70,19 @@ fun ScreenTimeCard(vm: ProbeViewModel) {
         if (timer != null) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(timer!!, modifier = Modifier.weight(1f))
+                OutlinedButton(onClick = { vm.health.extendTimer(15) }) { Text("+15 min") }
                 OutlinedButton(onClick = vm.health::stopTimer) { Text("Stop") }
             }
         } else {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(30, 45, 60, 90, 120).forEach { m -> OutlinedButton(onClick = { vm.health.startTimer(m) }) { Text(if (m < 60 || m % 60 != 0) "$m min" else "${m / 60} h") } }
+                vm.health.timerLengths.forEach { m -> OutlinedButton(onClick = { vm.health.startTimer(m) }) { Text(if (m < 60 || m % 60 != 0) "$m min" else "${m / 60} h") } }
             }
         }
+        Text(
+            "Also in the quick settings: pull down twice, tap ✏️ (edit) and drag the Band Probe \"Timer\" tile up.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         if (!expanded) return@HealthCard
 
         HorizontalDivider()

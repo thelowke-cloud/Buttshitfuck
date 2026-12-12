@@ -79,6 +79,18 @@
             </intent-filter>
         </service>
 
+        <!-- Quick Settings tile: the session timer (e.g. before a game on the PC) -->
+        <service
+            android:name=".app.TimerTile"
+            android:exported="true"
+            android:icon="@drawable/ic_tile_timer"
+            android:label="Timer"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
         <receiver
             android:name=".app.SmartAlarmReceiver"
             android:exported="false" />

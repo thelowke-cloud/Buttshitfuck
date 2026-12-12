@@ -1141,9 +1141,13 @@ class HealthController(
     /** For things the phone can't see (a game on the PC): "Ends 21:40". */
     val timer: StateFlow<String?> = _timer.asStateFlow()
     private var timerJob: Job? = null
+    private var timerEndMs = 0L
+
+    val timerLengths = listOf(30, 45, 60, 90, 120)
 
     fun startTimer(minutes: Int) {
         timerJob?.cancel()
+        timerEndMs = System.currentTimeMillis() + minutes * 60_000L
         val pm = appContext.getSystemService(android.os.PowerManager::class.java)
         val wl = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "BandProbe:timer").apply { acquire((minutes + 35) * 60_000L) }
         timerJob = scope.launch {
@@ -1167,6 +1171,12 @@ class HealthController(
     }
 
     fun stopTimer() { timerJob?.cancel() }
+
+    /** Adds [minutes] to the running timer (or starts a new one once time's up). */
+    fun extendTimer(minutes: Int) {
+        val left = timerEndMs - System.currentTimeMillis()
+        startTimer(if (timerJob?.isActive == true && left > 0) ((left + 59_999) / 60_000).toInt() + minutes else minutes)
+    }
 
     // ------------------------------------------------------------------ move reminder
 
