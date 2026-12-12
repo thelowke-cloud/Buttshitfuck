@@ -204,6 +204,34 @@ private fun NightView(vm: ProbeViewModel, date: LocalDate, reloadKey: Any?) {
             }
         }
         if (est?.hasStages == true) SleepRatioCard(est)
+        est?.let { e -> com.bandprobe.health.SleepScorer.score(night, e) }?.let { SleepScoreCard(it) }
+    }
+}
+
+/** Score card like Da Halo's, plus which parts cost points. */
+@Composable
+private fun SleepScoreCard(sc: com.bandprobe.health.SleepScore) {
+    HealthCard("Sleep quality score") {
+        Row(verticalAlignment = Alignment.Bottom) {
+            Text("${sc.score}", style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.Bold)
+            Text("  score", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+            Text(sc.label, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
+        }
+        Box(Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)).background(MaterialTheme.colorScheme.surfaceVariant)) {
+            Box(Modifier.fillMaxWidth(sc.score / 100f).height(6.dp).clip(RoundedCornerShape(3.dp)).background(MaterialTheme.colorScheme.primary))
+        }
+        val lost = sc.parts.filter { it.points > 0 }
+        Text(
+            if (lost.isEmpty()) "No points lost." else "Points lost: " + lost.joinToString(", ") { "${it.name.lowercase()} (${it.why})" },
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Text("Timing: ${sc.timing.label}", style = MaterialTheme.typography.bodyMedium)
+        Text(
+            "Modelled on Da Halo's score (\"based on the Pittsburgh Sleep Quality Index\"). Matched Da Halo on the first night compared; " +
+                "send Da Halo's score for a few more nights to check it.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 

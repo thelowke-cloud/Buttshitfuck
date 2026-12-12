@@ -178,4 +178,40 @@ class SleepTest {
         assertEquals(395, e.asleepMin)                               // 23:55–06:50 minus 20
         assertEquals(20, e.stageMinutes()[com.bandprobe.band.SleepStage.AWAKE])
     }
+
+    private fun bandNight(p: ByteArray, start: LocalDateTime, end: LocalDateTime, asleep: Int, eff: Int): Pair<Night, SleepEstimate> {
+        val blocks = com.bandprobe.band.CrpProtocol.decodeSleepStages(p, start, end)!!
+        val n = night(180, 660).copy(band = com.bandprobe.band.CrpProtocol.BandSleep(start, end, asleep, eff, blocks))
+        return n to SleepEstimator.estimate(n, after)!!
+    }
+
+    @Test fun scoreLosesPointsPerPart() {
+        // Made up: in bed 00:30, asleep 00:50 (20 min), deep 01:30–04:30, up 09:50 (> 9 h asleep), late on both ends.
+        val (n, e) = bandNight(
+            byteArrayOf(0x1D, 0, 0, 30, 1, 0, 50, 2, 1, 30, 1, 4, 30, 0, 9, 50),
+            LocalDateTime.of(2026, 12, 12, 0, 30), LocalDateTime.of(2026, 12, 12, 9, 50), 540, 96,
+        )
+        val sc = SleepScorer.score(n, e)!!
+        assertEquals(SleepTiming.POOR, sc.timing)
+        assertEquals(mapOf("Duration" to 0, "Efficiency" to 0, "Falling asleep" to 1, "Awake at night" to 0, "Deep sleep" to 0, "Timing" to 3),
+            sc.parts.associate { it.name to it.points })
+        assertEquals(83, sc.score)       // 100 - 4 x 4.2
+        assertEquals("Good", sc.label)
+    }
+
+    @Test fun goodNightScoresFull() {
+        val (n, e) = bandNight(
+            byteArrayOf(0x1D, 0, 22, 30, 1, 22, 40, 2, 23, 30, 3, 2, 0, 1, 3, 0, 0, 6, 40),
+            LocalDateTime.of(2026, 12, 11, 22, 30), LocalDateTime.of(2026, 12, 12, 6, 40), 480, 97,
+        )
+        val sc = SleepScorer.score(n, e)!!
+        assertEquals(SleepTiming.GOOD, sc.timing)
+        assertEquals(100, sc.score)
+        assertEquals("Excellent", sc.label)
+    }
+
+    @Test fun timingRating() {
+        assertEquals(SleepTiming.FAIR, SleepScorer.timing(java.time.LocalTime.of(23, 0), java.time.LocalTime.of(9, 30)))
+        assertEquals(SleepTiming.POOR, SleepScorer.timing(java.time.LocalTime.of(1, 0), java.time.LocalTime.of(10, 0)))
+    }
 }

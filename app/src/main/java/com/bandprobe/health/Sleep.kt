@@ -259,3 +259,62 @@ fun nightLabel(date: LocalDate): String {
     val g = java.time.format.DateTimeFormatter.ofPattern("EEE d MMM")
     return "${date.minusDays(1).format(f)} → ${date.format(g)}"
 }
+
+/** Da Halo's "Timing" rating: when you fell asleep and woke up. */
+enum class SleepTiming(val label: String) { GOOD("Good"), FAIR("Fair"), POOR("Poor") }
+
+/** One part of the score: 0 (fine) to 3 (worst), with the reason shown in the app. */
+data class ScorePart(val name: String, val points: Int, val why: String)
+
+data class SleepScore(val score: Int, val label: String, val timing: SleepTiming, val parts: List<ScorePart>)
+
+/**
+ * A sleep quality score in the style of Da Halo's, which says it is "based on the Pittsburgh
+ * Sleep Quality Index": duration, deep sleep ratio, time awake at night, wake-up time and so on.
+ * Da Halo's formula isn't known. This one scores six parts 0–3 like the PSQI does and takes
+ * [POINT] off 100 per point. [POINT] was fitted to the first night compared (Da Halo said 79), so
+ * it has to be checked against more nights.
+ */
+object SleepScorer {
+    const val POINT = 4.2
+
+    fun timing(fellAsleep: LocalTime, wokeUp: LocalTime): SleepTiming {
+        val asleepOk = fellAsleep >= LocalTime.of(21, 0) && fellAsleep <= LocalTime.of(23, 30)
+        val wakeOk = wokeUp >= LocalTime.of(5, 0) && wokeUp <= LocalTime.of(8, 30)
+        return when {
+            asleepOk && wakeOk -> SleepTiming.GOOD
+            asleepOk || wakeOk -> SleepTiming.FAIR
+            else -> SleepTiming.POOR
+        }
+    }
+
+    /** Needs the band's stages (for the deep sleep ratio). */
+    fun score(night: Night, e: SleepEstimate): SleepScore? {
+        if (!e.hasStages) return null
+        val latency = e.latencyMin ?: 0
+        val fellAsleep = night.timeAt(e.onset + latency).toLocalTime()
+        val wokeUp = night.timeAt(e.wake).toLocalTime()
+        val t = timing(fellAsleep, wokeUp)
+        val h = e.asleepMin / 60.0
+        val deepPct = e.stageMinutes()[SleepStage.DEEP]!! * 100 / e.asleepMin.coerceAtLeast(1)
+        val parts = listOf(
+            ScorePart(
+                "Duration",
+                when { h >= 7 && h <= 9 -> 0; h >= 6 && h <= 10 -> 1; h >= 5 -> 2; else -> 3 },
+                if (h > 9) "over 9 h" else if (h < 7) "under 7 h" else "7–9 h",
+            ),
+            ScorePart("Efficiency", when { e.efficiency >= 85 -> 0; e.efficiency >= 75 -> 1; e.efficiency >= 65 -> 2; else -> 3 }, "${e.efficiency} %"),
+            ScorePart("Falling asleep", when { latency <= 15 -> 0; latency <= 30 -> 1; latency <= 60 -> 2; else -> 3 }, "$latency min"),
+            ScorePart("Awake at night", when { e.awakeMin <= 10 -> 0; e.awakeMin <= 30 -> 1; e.awakeMin <= 60 -> 2; else -> 3 }, "${e.awakeMin} min"),
+            ScorePart("Deep sleep", when { deepPct >= 20 -> 0; deepPct >= 15 -> 1; deepPct >= 10 -> 2; else -> 3 }, "$deepPct %"),
+            ScorePart(
+                "Timing",
+                when (t) { SleepTiming.GOOD -> 0; SleepTiming.FAIR -> 2; SleepTiming.POOR -> 3 },
+                "asleep ${fellAsleep.toString().take(5)}, up ${wokeUp.toString().take(5)}",
+            ),
+        )
+        val score = Math.round(100 - parts.sumOf { it.points } * POINT).toInt().coerceIn(0, 100)
+        val label = when { score >= 90 -> "Excellent"; score >= 75 -> "Good"; score >= 60 -> "Fair"; else -> "Poor" }
+        return SleepScore(score, label, t, parts)
+    }
+}
