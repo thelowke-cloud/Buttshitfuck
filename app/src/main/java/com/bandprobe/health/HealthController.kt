@@ -323,27 +323,33 @@ class HealthController(
 
     private fun startLive() {
         liveJob?.cancel()
-        if (!_settings.value.liveHr && !_matchLive.value) return
+        if (!_settings.value.liveHr && !forcedLive) return
         liveJob = scope.launch { liveLoop() }
     }
 
-    private val _matchLive = MutableStateFlow(false)
-    /** True between the stream widget's match start and end: live heart rate runs, night pause or not. */
-    val matchLive: StateFlow<Boolean> = _matchLive.asStateFlow()
-    private var matchGuard: Job? = null
-
-    /** A match started/ended on the PC. Switches itself off after 2 h if no end arrives. */
-    fun setMatchLive(on: Boolean) {
-        matchGuard?.cancel()
-        if (on == _matchLive.value) { if (on) armMatchGuard(); return }
-        _matchLive.value = on
-        log.info("stream link: match ${if (on) "started" else "ended"}")
-        if (on) { armMatchGuard(); if (liveJob?.isActive != true) startLive() }
-        else if (!_settings.value.liveHr) liveJob?.cancel()
+    /** Why live heart rate is forced on besides the setting: a match, the stream, or a tap in the app. */
+    enum class LiveReason(val label: String, val maxMs: Long) {
+        MATCH("Match running", 2 * 3_600_000L),
+        STREAM("Stream live", 8 * 3_600_000L),
+        MANUAL("Live heart rate for stream", 6 * 3_600_000L),
     }
 
-    private fun armMatchGuard() {
-        matchGuard = scope.launch { delay(2 * 3_600_000L); setMatchLive(false) }
+    private val _liveReasons = MutableStateFlow<Set<LiveReason>>(emptySet())
+    /** Live heart rate runs while this isn't empty, night pause or not. */
+    val liveReasons: StateFlow<Set<LiveReason>> = _liveReasons.asStateFlow()
+    private val liveGuards = HashMap<LiveReason, Job>()
+    private val forcedLive get() = _liveReasons.value.isNotEmpty()
+
+    /** Turns a reason on or off; each switches itself off after its [LiveReason.maxMs]. */
+    fun setLiveReason(r: LiveReason, on: Boolean) {
+        liveGuards.remove(r)?.cancel()
+        val was = forcedLive
+        _liveReasons.update { if (on) it + r else it - r }
+        if (on) liveGuards[r] = scope.launch { delay(r.maxMs); setLiveReason(r, false) }
+        if (was == forcedLive) return
+        log.info("live heart rate ${if (forcedLive) "on" else "off"} (${r.name.lowercase()})")
+        if (forcedLive) { if (liveJob?.isActive != true) startLive() }
+        else if (!_settings.value.liveHr) liveJob?.cancel()
     }
 
     private val _bpmSamples = kotlinx.coroutines.flow.MutableSharedFlow<Pair<Long, Int>>(extraBufferCapacity = 64)
@@ -375,7 +381,7 @@ class HealthController(
                 val t = _today.value
                 val pause = when {
                     !client.isReady || !isCrp -> "not connected"
-                    !_matchLive.value && HealthSettings.livePaused(LocalTime.now(zone).hour) -> "paused at night (%02d:00–%02d:00) so the band can track sleep".format(HealthSettings.LIVE_PAUSE_FROM, HealthSettings.LIVE_PAUSE_UNTIL)
+                    !forcedLive && HealthSettings.livePaused(LocalTime.now(zone).hour) -> "paused at night (%02d:00–%02d:00) so the band can track sleep".format(HealthSettings.LIVE_PAUSE_FROM, HealthSettings.LIVE_PAUSE_UNTIL)
                     t.worn == false -> "paused: band is off your wrist"
                     (t.battery ?: 100) <= HealthSettings.LIVE_MIN_BATTERY && !t.charging -> "paused: band battery ${t.battery} %"
                     t.charging -> "paused: band is charging"
@@ -1254,7 +1260,7 @@ class HealthController(
         val s = f(old)
         _settings.value = s
         if (s.syncMinutes != old.syncMinutes && periodicJob?.isActive == true) startPeriodic()
-        if (s.liveHr != old.liveHr) { if (s.liveHr) startLive() else if (!_matchLive.value) liveJob?.cancel() }
+        if (s.liveHr != old.liveHr) { if (s.liveHr) startLive() else if (!forcedLive) liveJob?.cancel() }
         prefs.edit()
             .putInt("h_step_goal", s.stepGoal)
             .putBoolean("h_notify_goal", s.notifyGoal)

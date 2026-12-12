@@ -1,6 +1,7 @@
 package com.bandprobe.app
 
 import android.content.Context
+import com.bandprobe.health.HealthController.LiveReason
 import com.bandprobe.health.SleepScorer
 import com.bandprobe.band.SleepStage
 import com.bandprobe.health.StreamLinkProtocol
@@ -71,7 +72,7 @@ class StreamLink(private val hub: BandHub, context: Context) {
 
     private fun restart() {
         job?.cancel()
-        health.setMatchLive(false)
+        dropRemoteLive()
         if (!_enabled.value) { _status.value = "Off"; return }
         val t = StreamLinkProtocol.parseTarget(_address.value)
         if (t == null) { _status.value = "Type the PC's address on your home network, e.g. 10.0.0.5:7777"; return }
@@ -105,7 +106,7 @@ class StreamLink(private val hub: BandHub, context: Context) {
                 throw e
             } catch (e: Exception) {
                 _status.value = "Can't reach the widget: ${e.message}. Retrying in ${wait / 1000} s."
-                health.setMatchLive(false)
+                dropRemoteLive()
                 since = null
                 delay(wait)
                 wait = (wait * 2).coerceAtMost(60_000L)
@@ -122,8 +123,12 @@ class StreamLink(private val hub: BandHub, context: Context) {
                 "buzz ×${e.count}${if (e.long) " + long" else ""} (${e.reason.ifEmpty { "no reason" }})" + if (ok) "" else " · skipped: band busy or not connected"
             }
             is Event.Match -> {
-                health.setMatchLive(e.started)
+                health.setLiveReason(LiveReason.MATCH, e.started)
                 "match ${if (e.started) "started" else "ended"}${e.map?.let { " · $it" } ?: ""}"
+            }
+            is Event.Stream -> {
+                health.setLiveReason(LiveReason.STREAM, e.started)
+                "stream ${if (e.started) "live: heart rate on" else "ended"}"
             }
             is Event.Unknown -> "ignored unknown event '${e.type}'"
         }
@@ -131,13 +136,19 @@ class StreamLink(private val hub: BandHub, context: Context) {
         _recent.update { (listOf("${LocalTime.now().format(HM)} $text") + it).take(6) }
     }
 
-    /** Live heart rate, in batches every 3 s; dropped (not resent) if the widget is away. */
+    /** What the widget switched on goes off when the link drops; the app's own switch stays. */
+    private fun dropRemoteLive() {
+        health.setLiveReason(LiveReason.MATCH, false)
+        health.setLiveReason(LiveReason.STREAM, false)
+    }
+
+    /** Live heart rate, every second for the overlay; dropped (not resent) if the widget is away. */
     private suspend fun hrLoop(t: StreamLinkProtocol.Target) {
         val buf = ArrayList<Pair<Long, Int>>()
         val collector = hub.scope.launch { health.bpmSamples.collect { synchronized(buf) { buf += it } } }
         try {
             while (true) {
-                delay(3_000)
+                delay(1_000)
                 val batch = synchronized(buf) { buf.toList().also { buf.clear() } }
                 if (batch.isEmpty()) continue
                 val today = health.today.value

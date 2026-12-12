@@ -12,9 +12,11 @@ from the Band Probe repo, `docs/stream-link.md`).
    private networks only.
 2. Events: queue with increasing ids; push `buzz` 2 on match found, `buzz` 1 at 10 s left in
    agent select when not locked, `buzz` 3 + long when the BRB/Break timer ends, `match`
-   start/end with the Game scene. Each trigger gets an on/off switch in the config page.
+   start/end with the Game scene, `stream` start/end with Starting Soon / Ending. Each trigger gets an on/off switch in the config page.
 3. Heart rate: keep the last samples in memory, store them per match (timestamps) for the
-   clipper. Show ❤️ BPM in the Game frame when a sample is newer than 10 s.
+   clipper. Show ❤️ BPM in the Game frame when a sample is newer than 10 s: port the design in
+   Band Probe's `tools/heart_overlay.html` (pulsing heart at the real rate, colour by zone,
+   60 s line). Then retire `mock_widget.py` as the overlay source in Streamlabs.
 4. Sleep: store each night by `date`; show last night's score on the Lobby card.
 5. Status line in the config page: "Band Probe: linked, last contact 21:03" / "not linked".
 6. Test with Band Probe's `tools/mock_widget.py` turned around: the phone app itself, or curl

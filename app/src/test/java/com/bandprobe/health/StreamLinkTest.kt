@@ -29,9 +29,10 @@ class StreamLinkTest {
         val ev = StreamLinkProtocol.parseEvents(
             """{"events":[{"id":7,"type":"buzz","count":5,"long":true,"reason":"Match found"},
                 {"id":8,"type":"match","state":"start","map":"Haven"},{"id":9,"type":"match","state":"end"},
-                {"id":10,"type":"confetti"},{"type":"buzz"}],"next":10}""",
+                {"id":10,"type":"confetti"},{"type":"buzz"},{"id":11,"type":"stream","state":"start"}],"next":11}""",
         )
-        assertEquals(4, ev.size)
+        assertEquals(5, ev.size)
+        assertTrue((ev[4] as Event.Stream).started)
         val b = ev[0] as Event.Buzz
         assertEquals(7L, b.id); assertEquals(3, b.count); assertTrue(b.long); assertEquals("Match found", b.reason)
         val m = ev[1] as Event.Match

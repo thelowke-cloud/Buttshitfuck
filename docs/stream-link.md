@@ -34,14 +34,18 @@ networks.
 {"events":[
   {"id":12,"type":"buzz","count":2,"long":false,"reason":"Match found"},
   {"id":13,"type":"match","state":"start","map":"Haven"},
-  {"id":14,"type":"match","state":"end"}
-],"next":14}
+  {"id":14,"type":"match","state":"end"},
+  {"id":15,"type":"stream","state":"start"}
+],"next":15}
 ```
 
 - `buzz`: `count` 1–3 short buzzes, then a 2 s buzz if `long`. At most one every 3 s; skipped
   if the band is busy or not connected. `reason` (≤ 60 chars) shows in Band Probe's log.
 - `match`: `start` turns live heart rate on (even at night), `end` turns it off. Band Probe
   turns it off by itself after 2 h without an `end`, or when the link drops.
+- `stream`: `start` keeps live heart rate on for the whole stream (for the overlay), `end` stops
+  it. Off by itself after 8 h, or when the link drops. Band Probe also has its own switch
+  ("Live heart rate for stream now") for when the widget doesn't send this.
 - Ids only go up. Unknown types are ignored.
 
 Suggested triggers (the widget already knows these moments):
@@ -52,6 +56,7 @@ Suggested triggers (the widget already knows these moments):
 | Agent select: 10 s left and not locked | `buzz` 1 |
 | BRB / Break timer over | `buzz` 3 + `long` |
 | Game scene starts / match ends | `match` start / end |
+| Starting Soon scene / Ending scene done | `stream` start / end |
 
 ### Sleep (band → widget)
 
@@ -65,13 +70,17 @@ Suggested triggers (the widget already knows these moments):
 
 ## What the widget/clipper can do with it
 
-- **Game frame:** ❤️ live BPM (hide it when no sample for 10 s).
+- **Game frame:** ❤️ live BPM (hide it when no sample for 10 s). `tools/heart_overlay.html` is a
+  finished design to port to React: pulsing heart at the real rate, number orange from 120 and
+  red from 145, a 60 s line. Samples arrive every second while live heart rate runs.
 - **Tofu:** lines on spikes ("chat, 140 bpm on that 1v3").
 - **Clipper reviews:** keep the samples with their timestamps; heart rate per round, death and
   clutch; a tilt flag when it stays high for several rounds; spikes as a clip signal.
 - **Lobby:** last night's sleep score; win rate and RR after good vs bad nights.
 
-## Testing without the widget
+## Testing without the widget, and an overlay until it has one
 
-`python tools/mock_widget.py --token <token>` on the PC stands in for these endpoints: type
-`buzz 2`, `start Haven`, `end`; heart rate and sleep from the phone are printed.
+`python tools/mock_widget.py --token <token>` on the PC (port 7778, so it doesn't clash with the
+widget) stands in for these endpoints: type `stream on`, `buzz 2`, `start Haven`, `end`; heart
+rate and sleep from the phone are printed. It also serves the heart overlay at
+`http://localhost:7778/overlay` (only to the PC itself) for a Streamlabs Browser Source.

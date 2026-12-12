@@ -33,15 +33,25 @@ fun StreamLinkCard(vm: ProbeViewModel) {
     val token by link.token.collectAsState()
     val status by link.status.collectAsState()
     val recent by link.recent.collectAsState()
-    val match by vm.health.matchLive.collectAsState()
+    val reasons by vm.health.liveReasons.collectAsState()
+    val bpm by vm.health.liveSeries.collectAsState()
     var text by remember(address) { mutableStateOf(address) }
     var expanded by remember { mutableStateOf(false) }
     HealthCard("Stream PC link", trailing = { Switch(checked = on, onCheckedChange = link::setEnabled) }) {
         Text(status, style = MaterialTheme.typography.bodyMedium)
-        if (match) Text("🎮 Match running · live heart rate on", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
+        if (reasons.isNotEmpty()) {
+            Text(
+                "❤️ ${bpm.lastOrNull() ?: "–"} bpm · live: " + reasons.joinToString(", ") { it.label.lowercase() },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
+        if (on) Toggle("Live heart rate for stream now", com.bandprobe.health.HealthController.LiveReason.MANUAL in reasons) { v ->
+            vm.health.setLiveReason(com.bandprobe.health.HealthController.LiveReason.MANUAL, v)
+        }
         if (!on && !expanded) {
             Text(
-                "Lets your stream widget buzz the band (match found, agent select, BRB over) and switch live heart rate on for each match.",
+                "Your heart rate live on stream, and your stream widget can buzz the band (match found, agent select, BRB over).",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

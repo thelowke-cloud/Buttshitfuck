@@ -1,0 +1,87 @@
+<!doctype html>
+<!--
+  Live heart-rate overlay for Streamlabs/OBS (Browser Source, transparent background).
+  Served by tools/mock_widget.py at /overlay; reads /overlay/bpm twice a second.
+  Options in the URL: ?scale=1.5  &spark=0 (hide the line)  &color=ff4655  &label=0 (hide "BPM")
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; background: transparent; overflow: hidden; }
+  body { font-family: "Segoe UI", "Inter", system-ui, sans-serif; color: #fff; }
+  #box {
+    display: inline-flex; align-items: center; gap: 14px;
+    padding: 10px 18px 10px 14px; border-radius: 16px;
+    background: rgba(15, 17, 23, .72); backdrop-filter: blur(6px);
+    transform-origin: top left; transition: opacity .6s ease;
+  }
+  #box.stale { opacity: 0; }
+  #heart { width: 46px; height: 46px; animation: beat 1s infinite; filter: drop-shadow(0 0 6px var(--c)); }
+  #heart path { fill: var(--c); }
+  @keyframes beat {
+    0% { transform: scale(1); } 14% { transform: scale(1.18); } 28% { transform: scale(1); }
+    42% { transform: scale(1.1); } 70% { transform: scale(1); }
+  }
+  #num { font-size: 44px; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1; min-width: 2.2ch; text-align: right;
+         text-shadow: 0 2px 8px rgba(0,0,0,.5); transition: color .4s; }
+  #label { font-size: 13px; font-weight: 700; letter-spacing: .14em; opacity: .7; margin-top: 4px; }
+  #spark { display: block; }
+  .hot #num { color: #ffb15c; } .fire #num { color: var(--c); }
+  .fire #heart { filter: drop-shadow(0 0 14px var(--c)); }
+</style>
+</head>
+<body>
+<div id="box" class="stale">
+  <svg id="heart" viewBox="0 0 24 24"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>
+  <div>
+    <div id="num">--</div>
+    <div id="label">BPM</div>
+  </div>
+  <canvas id="spark" width="150" height="46"></canvas>
+</div>
+<script>
+  const q = new URLSearchParams(location.search);
+  const color = '#' + (q.get('color') || 'ff4655').replace(/[^0-9a-f]/gi, '').slice(0, 6);
+  const box = document.getElementById('box'), num = document.getElementById('num'),
+        heart = document.getElementById('heart'), spark = document.getElementById('spark');
+  document.documentElement.style.setProperty('--c', color);
+  box.style.transform = `scale(${parseFloat(q.get('scale') || '1')})`;
+  if (q.get('spark') === '0') spark.style.display = 'none';
+  if (q.get('label') === '0') document.getElementById('label').style.display = 'none';
+
+  let shown = null;
+  function draw(series) {
+    const c = spark.getContext('2d'), w = spark.width, h = spark.height;
+    c.clearRect(0, 0, w, h);
+    if (series.length < 2) return;
+    const lo = Math.min(...series) - 5, hi = Math.max(...series) + 5;
+    c.beginPath();
+    series.forEach((v, i) => {
+      const x = i / (series.length - 1) * (w - 4) + 2, y = h - 3 - (v - lo) / (hi - lo) * (h - 6);
+      i ? c.lineTo(x, y) : c.moveTo(x, y);
+    });
+    c.strokeStyle = color; c.lineWidth = 2.5; c.lineJoin = 'round'; c.shadowColor = color; c.shadowBlur = 6; c.stroke();
+  }
+  async function tick() {
+    try {
+      const r = await fetch('/overlay/bpm', { cache: 'no-store' });
+      const d = await r.json();
+      const fresh = d.bpm && d.age_ms < 10000;
+      box.classList.toggle('stale', !fresh);
+      if (fresh) {
+        if (d.bpm !== shown) {
+          num.textContent = d.bpm; shown = d.bpm;
+          heart.style.animationDuration = (60 / Math.max(40, Math.min(200, d.bpm))) + 's';
+        }
+        box.classList.toggle('hot', d.bpm >= 120 && d.bpm < 145);
+        box.classList.toggle('fire', d.bpm >= 145);
+        draw(d.series || []);
+      }
+    } catch (e) { box.classList.add('stale'); }
+    setTimeout(tick, 500);
+  }
+  tick();
+</script>
+</body>
+</html>

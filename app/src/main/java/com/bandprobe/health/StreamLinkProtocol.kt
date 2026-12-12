@@ -49,6 +49,8 @@ object StreamLinkProtocol {
         class Buzz(id: Long, val count: Int, val long: Boolean, val reason: String) : Event(id)
         /** A match started or ended: live heart rate runs in between. */
         class Match(id: Long, val started: Boolean, val map: String?) : Event(id)
+        /** The stream went live or ended: live heart rate runs in between (for the overlay). */
+        class Stream(id: Long, val started: Boolean) : Event(id)
         class Unknown(id: Long, val type: String) : Event(id)
     }
 
@@ -67,6 +69,7 @@ object StreamLinkProtocol {
                     (o["reason"] as? String ?: "").take(60),
                 )
                 "match" -> Event.Match(id, o["state"] == "start", (o["map"] as? String)?.take(30))
+                "stream" -> Event.Stream(id, o["state"] == "start")
                 else -> Event.Unknown(id, type.take(30))
             }
         }
